@@ -127,10 +127,11 @@ async function processJob(job: ClaimedJob) {
     })
     await pipeline(body, fs.createWriteStream(base), { signal: controller.signal })
     if (fs.statSync(base).size !== job.sourceSize) throw new Error(`受け取った大きさが違います (${fs.statSync(base).size} / ${job.sourceSize})`)
-    log(`元を受け取った (${job.sourceSize} バイト、${Math.round((Date.now() - t) / 1000)} 秒)`)
+    const downloadSeconds = Math.round((Date.now() - t) / 100) / 10
+    log(`元を受け取った (${job.sourceSize} バイト、${downloadSeconds} 秒)`)
     // 2. 判定・エンコード
     const outcome = await evaluateAndEncode(base, job.prepared, job.settings, path.join(work, "enc"), ctx)
-    outcome.timings["受け取り"] = Math.round((Date.now() - t) / 100) / 10
+    outcome.timings["受け取り"] = downloadSeconds
     // 3. 結果を返す
     if (outcome.decision === "encoded" && outcome.output) {
       ctx.progress("結果を送信中", 0.98)
