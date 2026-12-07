@@ -109,7 +109,7 @@ async function prepareJob(job: Job) {
     const src = sourcePath(job.file)
     if (!src || !fs.existsSync(src)) throw new Error(`元動画がありません: ${job.file}`)
     ctx.progress("元動画を調べて直す", 0)
-    const prepared = await prepareSource(src, splitJobFile(job.file)!.rel, work, job.settings!.audioMaxKbps, ctx)
+    const prepared = await prepareSource(src, splitJobFile(job.file)!.rel, work, job.settings!.audioMaxKbps, job.settings!.maxShortSide, ctx)
     finishPrepare(job.id, prepared, elapsed())
     ctx.log(`準備が終わった (${Math.round(elapsed() / 1000)} 秒)`)
   } catch (err) {

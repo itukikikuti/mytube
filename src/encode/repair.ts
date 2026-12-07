@@ -25,8 +25,10 @@ export type Prepared = {
   // 行った直し: remux = MP4 に詰め直し / ctts = 時刻を作り直し / audio = 音声を Opus に
   repairs: ("remux" | "ctts" | "audio")[]
   notes: string[]
-  // 映像が Web で再生できない (必ずエンコードする) ときの理由
+  // 必ずエンコードするときの理由 (映像が Web で再生できない・解像度が上限を超える)
   mustEncode: string | null
+  // 元の映像ビットレートを上限にする (再生できない形式のとき。解像度の上限で縮めるときは付けない)
+  mustEncodeCap?: boolean
   // エンコードのとき、元の時刻を使わずデコードした順番から付け直す (時刻が壊れていて直せなかったとき)
   byOrder: boolean
   timestampProblem: string | null
@@ -72,7 +74,7 @@ export function audioDecisionForEncode(maxKbps: number) {
   })
 }
 
-export async function prepareSource(src: string, name: string, work: string, audioMaxKbps: number, ctx: JobContext): Promise<Prepared> {
+export async function prepareSource(src: string, name: string, work: string, audioMaxKbps: number, maxShortSide: number, ctx: JobContext): Promise<Prepared> {
   const opts: RunOptions = { signal: ctx.signal }
   fs.mkdirSync(work, { recursive: true })
   const sourceSize = fs.statSync(src).size
@@ -89,9 +91,19 @@ export async function prepareSource(src: string, name: string, work: string, aud
 
   const timestamps = await timestampProblem(src, opts, String(v.index))
   if (timestamps) ctx.log(`映像の時刻が壊れている: ${timestamps}`)
-  const base = (fields: Partial<Prepared>): Prepared => ({
-    sourceSize, source, base: "source", baseSize: sourceSize, info, repairs: [], notes: [], mustEncode: null, byOrder: false, timestampProblem: timestamps, ...fields,
-  })
+  // 短辺が上限を超える動画は、縮まない見込みでも必ず上限まで縮めてエンコードする (直せるところは先に直す)
+  const shortSide = Math.min(v.width, v.height)
+  const oversize = shortSide > maxShortSide ? `短辺 ${shortSide} が上限 ${maxShortSide} を超える` : null
+  const base = (fields: Partial<Prepared>): Prepared => {
+    const p: Prepared = {
+      sourceSize, source, base: "source", baseSize: sourceSize, info, repairs: [], notes: [], mustEncode: null, mustEncodeCap: !!fields.mustEncode, byOrder: false, timestampProblem: timestamps, ...fields,
+    }
+    if (!p.mustEncode && oversize) {
+      ctx.log(`必ずエンコード: ${oversize}`)
+      return { ...p, mustEncode: oversize, mustEncodeCap: false }
+    }
+    return p
+  }
 
   // 映像が Web で再生できない → 直さずに必ずエンコード (時刻が壊れていればデコードした順番から付け直す)
   let mustEncode: string | null = null

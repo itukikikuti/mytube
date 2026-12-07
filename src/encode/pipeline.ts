@@ -239,7 +239,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
     crf = best?.crf ?? settings.crfMin
     // 元より大きくしない: 元の映像ビットレートを上限にする
     const sourceKbps = Math.round((prep.source.videoBitRate || v.bitRate) / 1000)
-    maxKbps = sourceKbps ? Math.max(50, sourceKbps) : undefined
+    maxKbps = sourceKbps && prep.mustEncodeCap !== false ? Math.max(50, sourceKbps) : undefined
     ctx.log(`必ずエンコード (${mustEncode}): CRF ${crf}${best ? "" : ` (CRF ${settings.crfMin} でも VMAF ${target} に届かない)`}${maxKbps ? `、上限 ${maxKbps}kbps (元の映像ビットレート)` : ""}`)
   } else if (worthless) {
     return keep(worthless)
@@ -319,7 +319,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
     (problems.length ? `\n問題: ${problems.join(" / ")}` : "、問題なし"))
   if (problems.length) {
     removeQuietly(muxed)
-    if (mustEncode) throw new Error(`エンコード結果の検査で問題 (映像が Web で再生できないため元のままにはしない): ${problems.join(" / ")}`)
+    if (mustEncode) throw new Error(`エンコード結果の検査で問題 (必ずエンコードするものなので元のままにはしない): ${problems.join(" / ")}`)
     return keep(`エンコード結果の検査で問題: ${problems.join(" / ")}`)
   }
   const encodedSize = fs.statSync(muxed).size
