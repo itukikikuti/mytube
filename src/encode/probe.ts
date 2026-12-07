@@ -42,6 +42,8 @@ export type AudioTrack = {
   channels: number
   // bps。分からなければ 0
   bitRate: number
+  // 準備で全編をデコードしたときのエラーの数 (壊れた音声はコピーせずエンコードし直す)
+  decodeErrors?: number
   duration: number
   startTime: number
 }

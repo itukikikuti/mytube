@@ -7,7 +7,7 @@ import fs from "node:fs"
 import path from "node:path"
 import type { JobContext } from "./pipeline.js"
 import { packetSummary, probeMedia, timestampProblem, videoPackets, type AudioTrack, type MediaInfo } from "./probe.js"
-import { runChecked, type RunOptions } from "./process.js"
+import { run, runChecked, type RunOptions } from "./process.js"
 
 // Web (ブラウザ) でそのまま再生できる映像・音声 (ユーザーと決めたルール)
 export const WEB_VIDEO_CODECS = new Set(["h264", "hevc", "av1", "vp9"])
@@ -63,13 +63,13 @@ function audioKbps(t: AudioTrack, maxKbps: number): number {
 }
 
 export function audioDecisionForRepair(maxKbps: number) {
-  return (t: AudioTrack) => ({ copy: WEB_AUDIO_CODECS.has(t.codec), kbps: audioKbps(t, maxKbps) })
+  return (t: AudioTrack) => ({ copy: WEB_AUDIO_CODECS.has(t.codec) && !t.decodeErrors, kbps: audioKbps(t, maxKbps) })
 }
 
 // エンコード結果に付ける音声: min(上限, 元のビットレート)、ステレオまで。元が aac/opus/mp3 で上限以下ならそのまま
 export function audioDecisionForEncode(maxKbps: number) {
   return (t: AudioTrack) => ({
-    copy: WEB_AUDIO_CODECS.has(t.codec) && t.bitRate > 0 && t.bitRate <= maxKbps * 1000 * 1.02 && t.channels <= 2,
+    copy: WEB_AUDIO_CODECS.has(t.codec) && !t.decodeErrors && t.bitRate > 0 && t.bitRate <= maxKbps * 1000 * 1.02 && t.channels <= 2,
     kbps: audioKbps(t, maxKbps),
   })
 }
@@ -91,6 +91,13 @@ export async function prepareSource(src: string, name: string, work: string, aud
 
   const timestamps = await timestampProblem(src, opts, String(v.index))
   if (timestamps) ctx.log(`映像の時刻が壊れている: ${timestamps}`)
+  // 音声を全編デコードしてエラーを数える (壊れた音声はコピーせず Opus にエンコードし直す。音声だけなので速い)
+  for (const t of info.audios) {
+    const r = await run("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-i", src, "-map", `0:${t.index}`, "-vn", "-sn", "-dn", "-f", "null", "-"], opts)
+    t.decodeErrors = r.stderr.split("\n").filter((l) => l.trim()).length + (r.code === 0 ? 0 : 1)
+    if (t.decodeErrors) ctx.log(`音声 (ストリーム ${t.index}) のデコードでエラー ${t.decodeErrors} 件: コピーせず Opus にエンコードし直す`)
+  }
+
   // 短辺が上限を超える動画は、縮まない見込みでも必ず上限まで縮めてエンコードする (直せるところは先に直す)
   const shortSide = Math.min(v.width, v.height)
   const oversize = shortSide > maxShortSide ? `短辺 ${shortSide} が上限 ${maxShortSide} を超える` : null
