@@ -39,6 +39,22 @@ settingsToggle.addEventListener('click', () => {
   settingsToggle.setAttribute('aria-expanded', String(open));
 });
 
+// タブ (ジョブ / NAS / upload)。ジョブの一覧はジョブのタブを開いている間だけ 3秒ごとに更新する
+window.encodeTab = 'jobs';
+const tabLoaded = new Set(['jobs']);
+document.getElementById('encode-tabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-tab]');
+  if (!btn) return;
+  const tab = btn.dataset.tab;
+  window.encodeTab = tab;
+  for (const b of document.querySelectorAll('#encode-tabs [data-tab]')) b.classList.toggle('is-active', b === btn);
+  for (const panel of document.querySelectorAll('[data-tab-panel]')) panel.hidden = panel.dataset.tabPanel !== tab;
+  if (tab !== 'jobs' && !tabLoaded.has(tab)) {
+    tabLoaded.add(tab);
+    htmx.trigger(document.body, `encode-tab-${tab}`);
+  }
+});
+
 document.getElementById('encode-modal-close').addEventListener('click', () => modal.close());
 modal.addEventListener('close', () => {
   player.unload();

@@ -1,13 +1,20 @@
+import fs from "node:fs"
+import path from "node:path"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 import { Hono, type Context } from "hono"
 import { serveStatic } from "@hono/node-server/serve-static"
-import { encodePaths } from "./config.js"
+import { completeJob, repairText } from "./complete.js"
 import {
-  enqueueJob, enqueueNewJobs, getJob, listJobs, listProbes, loadSettings, readHeartbeat, requestCancel, retryJob, saveSettings,
-  type Job, type ProbeRow,
+  appendLog, cancelAllQueued, claimNextJob, countQueued, countRunning, enqueueJob, enqueueNewJobs, finishJob, getJob, getMarker, listJobs, listProbes,
+  loadSettings, readHeartbeats, requestCancel, retryJob, saveSettings, updateProgress, writeHeartbeat, type Job, type ProbeRow,
 } from "./db.js"
-import { encodePathSegments, listVideoFiles, resolveInside, sendFile, type UploadFile } from "./files.js"
+import { encodePathSegments, sendFile } from "./files.js"
 import { escapeHtml, formatDuration, formatSize } from "./html.js"
+import type { EncodeOutcome } from "./pipeline.js"
+import { BASE_FILE } from "./repair.js"
 import { encodeSettingsSchema, type EncodeSettings } from "./settings.js"
+import { listUploadFiles, listVideoNames, loadNasClasses, mediaPath, sourcePath, workDirFor, type NasClass } from "./sources.js"
 
 // エンコード確認画面 (/encode)。既存の一覧・DB とは独立している
 export const encodeApp = new Hono()
@@ -15,12 +22,18 @@ export const encodeApp = new Hono()
 encodeApp.get("/", serveStatic({ path: "./static/encode.html" }))
 
 const STATUS_LABELS: Record<string, string> = {
-  none: "未処理",
+  none: "未登録",
   queued: "待ち",
   running: "実行中",
   done: "完了",
   failed: "失敗",
   canceled: "キャンセル",
+}
+
+const WORKER_LABELS: Record<string, string> = { server: "サーバー", "server-prep": "サーバー (準備)", pc: "PC" }
+
+function workerLabel(name: string | null | undefined) {
+  return name ? WORKER_LABELS[name] ?? name : ""
 }
 
 function formatElapsed(ms: number): string {
@@ -32,116 +45,270 @@ function formatElapsed(ms: number): string {
   return `${s}秒`
 }
 
-function percentChange(from: number, to: number): string {
-  const diff = (1 - to / from) * 100
-  return diff >= 0 ? `-${diff.toFixed(1)}%` : `+${(-diff).toFixed(1)}%`
+function percentOf(from: number, to: number): string {
+  return `${((to / from) * 100).toFixed(1)}%`
 }
 
-function mediaUrl(root: "upload" | "encoded", rel: string) {
-  return `/encode/media/${root}/${encodePathSegments(rel)}`
+function mediaUrl(file: string) {
+  return `/encode/media/${encodePathSegments(file)}`
 }
 
-function probeSummary(probe: ProbeRow | undefined): string {
-  if (!probe) return `<span>解析待ち</span>`
-  if (!probe.info) return `<span>解析失敗: ${escapeHtml(probe.error ?? "")}</span>`
-  const { info } = probe
-  const parts = [`<span>${formatDuration(info.duration)}</span>`]
-  if (info.video) parts.push(`<span>${escapeHtml(info.video.codec)} ${info.video.width}×${info.video.height} ${Math.round(info.video.avgFps * 100) / 100}fps</span>`)
-  parts.push(`<span>${info.audio ? `${escapeHtml(info.audio.codec)} ${info.audio.channels}ch` : "音声なし"}</span>`)
-  return parts.join("")
+function shortName(file: string) {
+  return file.replace(/^(upload|videos)\//, "")
+}
+
+// ===== 結果の一言 (一覧・詳細) =====
+function methodText(job: Job): string {
+  const r = job.result
+  if (!r) return ""
+  if (r.decision === "encoded") return `AV1 CRF ${r.crf}${r.repairs.length ? ` (${repairText(r.repairs)}してから)` : ""}`
+  if (r.decision === "repaired") return repairText(r.repairs)
+  return "元のまま"
 }
 
 function resultSummary(job: Job): string {
   const r = job.result
   if (!r) return ""
   const parts: string[] = []
-  if (r.encodedSize) parts.push(`<span>${formatSize(r.sourceSize)} → <strong>${formatSize(r.encodedSize)}</strong> (${percentChange(r.sourceSize, r.encodedSize)})</span>`)
-  if (r.metrics?.vmaf) parts.push(`<span>VMAF 平均 <strong>${r.metrics.vmaf.mean.toFixed(2)}</strong> / 下位1% ${r.metrics.vmaf.p1.toFixed(2)}</span>`)
-  if (r.crf) parts.push(`<span>CRF ${r.crf.min === r.crf.max ? r.crf.min : `${r.crf.min}〜${r.crf.max}`}</span>`)
-  parts.push(`<span>${formatElapsed(job.elapsedMs)}</span>`)
-  parts.push(r.decision === "encoded"
-    ? `<span class="encode-decision-encoded">結果を採用</span>`
-    : `<span class="encode-decision-original" title="${escapeHtml(r.reason)}">元を採用</span>`)
-  return `<div class="encode-item-result">${parts.join("")}</div>`
+  const cls = r.decision === "original" ? "encode-decision-original" : "encode-decision-encoded"
+  parts.push(`<span class="${cls}">${escapeHtml(methodText(job))}</span>`)
+  if (r.outputSize) parts.push(`<span>${formatSize(r.sourceSize)} → <strong>${formatSize(r.outputSize)}</strong> (${percentOf(r.sourceSize, r.outputSize)})</span>`)
+  else parts.push(`<span>${formatSize(r.sourceSize)}</span>`)
+  if (r.decision !== "encoded" && r.crf) parts.push(`<span>CRF ${r.crf}${r.estimate ? ` 見込み ${(r.estimate * 100).toFixed(0)}%` : ""}</span>`)
+  parts.push(`<span>${formatElapsed(job.elapsedMs)}${r.worker ? ` (${escapeHtml(workerLabel(r.worker))})` : ""}</span>`)
+  return `<div class="encode-item-result">${parts.join("")}</div><div class="encode-item-reason">${escapeHtml(r.reason)}</div>`
 }
 
 // 見比べを開くボタン (詳細だけでも開ける)
 function compareButton(job: Job, fps: number) {
-  const encodedSrc = job.result?.outputFile ? mediaUrl("encoded", job.result.outputFile) : ""
+  const encodedSrc = job.result?.outputFile ? mediaUrl(job.result.outputFile) : ""
   return `
     <button type="button" class="encode-btn" data-compare-open
       data-encoded-src="${escapeHtml(encodedSrc)}"
-      data-original-src="${escapeHtml(mediaUrl("upload", job.file))}"
+      data-original-src="${escapeHtml(mediaUrl(job.file))}"
       data-fps="${fps}"
       data-detail-url="/encode/jobs/${job.id}">${encodedSrc ? "確認" : "詳細"}</button>
   `
 }
 
-function jobActions(job: Job | undefined, file: string, fps: number): string {
-  const fileField = `hx-vals='${escapeHtml(JSON.stringify({ file }))}'`
-  if (!job) {
-    return `<button type="button" class="encode-btn encode-btn-primary" hx-post="/encode/jobs" ${fileField} hx-swap="none">エンコード</button>`
-  }
+function jobButtons(job: Job, fps: number): string {
   const buttons: string[] = []
   if (job.status === "queued" || job.status === "running") {
     buttons.push(`<button type="button" class="encode-btn" hx-post="/encode/jobs/${job.id}/cancel" hx-swap="none" ${job.cancelRequested ? "disabled" : ""}>キャンセル</button>`)
   } else {
-    buttons.push(`<button type="button" class="encode-btn" hx-post="/encode/jobs/${job.id}/retry" hx-swap="none" hx-confirm="もう一度エンコードしますか？ (前回の結果は上書きされます)">${job.status === "done" ? "再エンコード" : "再試行"}</button>`)
+    buttons.push(`<button type="button" class="encode-btn" hx-post="/encode/jobs/${job.id}/retry" hx-swap="none" hx-confirm="もう一度処理しますか？ (前回の結果は上書きされます)">${job.status === "done" ? "やり直す" : "再試行"}</button>`)
   }
   buttons.push(compareButton(job, fps))
   return buttons.join("")
 }
 
-function listItem(file: UploadFile | null, name: string, probe: ProbeRow | undefined, job: Job | undefined): string {
+function addButton(file: string): string {
+  return `<button type="button" class="encode-btn encode-btn-primary" hx-post="/encode/jobs" hx-vals='${escapeHtml(JSON.stringify({ file }))}' hx-swap="none">追加</button>`
+}
+
+function statusBadge(job: Job | undefined): string {
   const status = job?.status ?? "none"
-  const fps = probe?.info?.video?.avgFps ?? 30
-  const showProgress = status === "running" || status === "queued"
-  const stage = status === "running" && job?.stage ? ` ${escapeHtml(job.stage)}` : ""
+  let text = STATUS_LABELS[status]
+  if (job && status === "running") text += ` ${escapeHtml(job.stage)} ${Math.floor(job.progress * 100)}%${job.worker ? ` (${escapeHtml(workerLabel(job.worker))})` : ""}`
+  if (job && status === "queued") text += job.phase === "encode" ? " (準備済み)" : ""
+  return `<span class="encode-status" data-status="${status}">${text}</span>`
+}
+
+function jobItem(job: Job, meta: string, fps: number): string {
+  const active = job.status === "running" || job.status === "queued"
   return `
     <div class="encode-item">
       <div>
-        <p class="encode-item-name">${escapeHtml(name)}</p>
-        <div class="encode-item-meta">
-          <span class="encode-status" data-status="${status}">${STATUS_LABELS[status]}${stage}${status === "running" ? ` ${Math.floor((job?.progress ?? 0) * 100)}%` : ""}</span>
-          ${file ? `<span>${formatSize(file.size)}</span>${probeSummary(probe)}` : `<span>upload にファイルがありません</span>`}
-        </div>
-        ${job ? resultSummary(job) : ""}
-        ${job?.status === "failed" && job.error ? `<div class="encode-item-result"><span>${escapeHtml(job.error.split("\n")[0])}</span></div>` : ""}
+        <p class="encode-item-name">${escapeHtml(shortName(job.file))}</p>
+        <div class="encode-item-meta">${statusBadge(job)}${meta}</div>
+        ${resultSummary(job)}
+        ${job.status === "failed" && job.error ? `<div class="encode-item-reason">${escapeHtml(job.error.split("\n")[0])}</div>` : ""}
       </div>
-      <div class="encode-item-actions">${file || job ? jobActions(job, name, fps) : ""}</div>
-      ${showProgress ? `<div class="encode-progress"><div style="width: ${((job?.progress ?? 0) * 100).toFixed(1)}%"></div></div>` : ""}
+      <div class="encode-item-actions">${jobButtons(job, fps)}</div>
+      ${active ? `<div class="encode-progress"><div style="width: ${(job.status === "running" ? job.progress * 100 : 0).toFixed(1)}%"></div></div>` : ""}
     </div>
   `
 }
 
-encodeApp.get("/list", (c) => {
-  const files = listVideoFiles(encodePaths.uploadDir)
-  const probes = listProbes()
-  const jobs = new Map(listJobs().map((job) => [job.file, job]))
-  const items = files.map((file) => listItem(file, file.name, probes.get(file.name), jobs.get(file.name)))
-  // upload から無くなったファイルのジョブも残っていれば表示する
-  const fileNames = new Set(files.map((f) => f.name))
-  for (const job of jobs.values()) {
-    if (!fileNames.has(job.file)) items.push(listItem(null, job.file, undefined, job))
-  }
+function classMeta(c: NasClass | undefined): string {
+  if (!c) return `<span>未分類</span>`
+  const reason = [c.web, c.ts].filter(Boolean).join(" ")
+  return `<span class="encode-cat">${escapeHtml(c.cat)}</span><span>${formatDuration(c.duration)}</span><span>${escapeHtml(c.vcodec)} ${c.width}×${c.height} ${Math.round(c.fps * 100) / 100}fps ${c.videoKbps}kbps</span>${reason ? `<span>${escapeHtml(reason)}</span>` : ""}`
+}
 
+function probeMeta(probe: ProbeRow | undefined): string {
+  if (!probe) return `<span>解析待ち</span>`
+  if (!probe.info) return `<span>解析失敗: ${escapeHtml(probe.error ?? "")}</span>`
+  const { info } = probe
+  const parts = [`<span>${formatDuration(info.duration)}</span>`]
+  if (info.video) parts.push(`<span>${escapeHtml(info.video.codec)} ${info.video.width}×${info.video.height} ${Math.round(info.video.avgFps * 100) / 100}fps</span>`)
+  parts.push(`<span>${info.audios.length ? info.audios.map((a) => `${escapeHtml(a.codec)} ${a.channels}ch`).join(", ") : "音声なし"}</span>`)
+  return parts.join("")
+}
+
+// ===== 上の集計 (本数・状態・ワーカー) =====
+function summaryHtml(jobs: Job[]): string {
   const counts: Record<string, number> = {}
-  for (const job of jobs.values()) counts[job.status] = (counts[job.status] ?? 0) + 1
-  const heartbeat = readHeartbeat()
-  const workerAlive = heartbeat !== null && Date.now() - heartbeat < 60_000
-  const doneJobs = [...jobs.values()].filter((j) => j.status === "done" && j.result)
-  const totalSource = doneJobs.reduce((s, j) => s + j.result!.sourceSize, 0)
-  const totalFinal = doneJobs.reduce((s, j) => s + (j.result!.decision === "encoded" ? j.result!.encodedSize ?? j.result!.sourceSize : j.result!.sourceSize), 0)
-  const summary = [
-    `${files.length} 本`,
+  for (const job of jobs) counts[job.status] = (counts[job.status] ?? 0) + 1
+  const done = jobs.filter((j) => j.status === "done" && j.result)
+  const totalSource = done.reduce((s, j) => s + j.result!.sourceSize, 0)
+  const totalFinal = done.reduce((s, j) => s + (j.result!.outputSize ?? j.result!.sourceSize), 0)
+  const byDecision: Record<string, number> = {}
+  for (const j of done) byDecision[j.result!.decision] = (byDecision[j.result!.decision] ?? 0) + 1
+  const workers = readHeartbeats().filter((b) => b.name !== "server-prep").map((b) => {
+    const alive = Date.now() - b.at < 90_000
+    return `${workerLabel(b.name)} ${alive ? b.state || "稼働中" : `停止中 (最終 ${new Date(b.at).toLocaleString("ja-JP")})`}`
+  })
+  return [
+    `ジョブ ${jobs.length} 件`,
     ...["running", "queued", "done", "failed", "canceled"].filter((s) => counts[s]).map((s) => `${STATUS_LABELS[s]} ${counts[s]}`),
-    totalSource ? `完了分 ${formatSize(totalSource)} → ${formatSize(totalFinal)} (${percentChange(totalSource, totalFinal)})` : "",
-    workerAlive ? "ワーカー稼働中" : `⚠ ワーカー停止中${heartbeat ? ` (最終 ${new Date(heartbeat).toLocaleString("ja-JP")})` : ""}`,
+    done.length ? `完了の内訳: AV1 ${byDecision.encoded ?? 0} / 直しただけ ${byDecision.repaired ?? 0} / 元のまま ${byDecision.original ?? 0}` : "",
+    totalSource ? `完了分 ${formatSize(totalSource)} → ${formatSize(totalFinal)} (${percentOf(totalSource, totalFinal)})` : "",
+    workers.length ? `ワーカー: ${workers.join("、")}` : "⚠ ワーカーの記録なし",
   ].filter(Boolean).join("・")
+}
 
+// ===== ジョブの一覧 =====
+const JOB_LIMIT = 300
+
+encodeApp.get("/list", (c) => {
+  const filter = c.req.query("status") ?? "all"
+  const jobs = listJobs()
+  const probes = listProbes()
+  const classes = loadNasClasses()
+  const rank: Record<string, number> = { running: 0, queued: 1, failed: 2, done: 3, canceled: 4 }
+  const shown = jobs
+    .filter((j) => filter === "all" || (filter === "active" ? j.status === "running" || j.status === "queued" : j.status === filter))
+    .sort((a, b) => rank[a.status] - rank[b.status] || (a.status === "queued" ? a.createdAt - b.createdAt || a.id - b.id : (b.finishedAt ?? 0) - (a.finishedAt ?? 0)))
+  const items = shown.slice(0, JOB_LIMIT).map((job) => {
+    const isVideos = job.file.startsWith("videos/")
+    const cls = isVideos ? classes.get(shortName(job.file)) : undefined
+    const probe = isVideos ? undefined : probes.get(job.file)
+    const fps = cls?.fps || probe?.info?.video?.avgFps || 30
+    return jobItem(job, `<span>${isVideos ? "NAS" : "upload"}</span>${isVideos ? classMeta(cls) : probeMeta(probe)}`, fps)
+  })
   return c.html(`
-    <div id="encode-summary" hx-swap-oob="true">${escapeHtml(summary)}</div>
-    ${items.length ? items.join("") : `<p class="encode-empty">upload フォルダに動画がありません (${escapeHtml(encodePaths.uploadDir)})</p>`}
+    <div id="encode-summary" hx-swap-oob="true">${escapeHtml(summaryHtml(jobs))}</div>
+    ${items.length ? items.join("") : `<p class="encode-empty">ジョブがありません。「NAS」「upload」から追加してください</p>`}
+    ${shown.length > JOB_LIMIT ? `<p class="encode-empty">ほか ${shown.length - JOB_LIMIT} 件</p>` : ""}
+  `)
+})
+
+// ===== NAS (Videos の直下) =====
+type NasFilter = { cat: string; reason: string; res: string; job: string; q: string; sort: string }
+
+function nasFilter(source: Record<string, unknown>): NasFilter {
+  const s = (k: string) => (typeof source[k] === "string" ? (source[k] as string) : "")
+  return { cat: s("cat") || "A", reason: s("reason"), res: s("res"), job: s("job") || "none", q: s("q").trim(), sort: s("sort") || "class" }
+}
+
+const RES_RANGES: Record<string, [number, number]> = { "400": [0, 400], "480": [401, 576], "720": [577, 800], "1080": [801, 1100], "2160": [1101, 99999] }
+
+function nasMatches(f: NasFilter, jobs: Map<string, Job>): { name: string; cls: NasClass | undefined; job: Job | undefined }[] {
+  const classes = loadNasClasses()
+  const names = listVideoNames()
+  const rows = [...names].map((name) => ({ name, cls: classes.get(name), job: jobs.get(`videos/${name}`) }))
+  const q = f.q.toLowerCase()
+  const filtered = rows.filter(({ name, cls, job }) => {
+    if (f.cat === "none" ? cls : f.cat !== "all" && cls?.cat !== f.cat) return false
+    if (f.reason) {
+      const text = `${cls?.web ?? ""} ${cls?.ts ?? ""}`
+      if (f.reason === "ptsdts" && !text.includes("pts=dts")) return false
+      if (f.reason === "dup" && !text.includes("pts重複")) return false
+      if (f.reason === "mkv" && !text.includes("mkv")) return false
+      if (f.reason === "mpeg4" && !text.includes("mpeg4")) return false
+    }
+    if (f.res) {
+      const range = RES_RANGES[f.res]
+      const short = cls ? Math.min(cls.width, cls.height) : -1
+      if (!range || short < range[0] || short > range[1]) return false
+    }
+    if (f.job === "none" && job) return false
+    if (f.job === "has" && !job) return false
+    if (q && !name.toLowerCase().includes(q)) return false
+    return true
+  })
+  const sorters: Record<string, (a: (typeof rows)[number], b: (typeof rows)[number]) => number> = {
+    class: (a, b) => (a.cls?.order ?? 1e9) - (b.cls?.order ?? 1e9),
+    short: (a, b) => (a.cls?.duration ?? 1e9) - (b.cls?.duration ?? 1e9),
+    long: (a, b) => (b.cls?.duration ?? 0) - (a.cls?.duration ?? 0),
+    big: (a, b) => (b.cls?.size ?? 0) - (a.cls?.size ?? 0),
+    name: (a, b) => a.name.localeCompare(b.name, "ja"),
+  }
+  return filtered.sort(sorters[f.sort] ?? sorters.class)
+}
+
+const NAS_LIMIT = 200
+
+encodeApp.get("/nas", (c) => {
+  const f = nasFilter(c.req.query())
+  const jobs = new Map(listJobs().map((j) => [j.file, j]))
+  const rows = nasMatches(f, jobs)
+  const total = rows.reduce((s, r) => s + (r.cls?.size ?? 0), 0)
+  const hours = rows.reduce((s, r) => s + (r.cls?.duration ?? 0), 0) / 3600
+  const addable = rows.filter((r) => !r.job).length
+  const items = rows.slice(0, NAS_LIMIT).map(({ name, cls, job }) => {
+    const file = `videos/${name}`
+    if (job) return jobItem(job, `${classMeta(cls)}<span>${cls ? formatSize(cls.size) : ""}</span>`, cls?.fps || 30)
+    return `
+      <div class="encode-item">
+        <div>
+          <p class="encode-item-name">${escapeHtml(name)}</p>
+          <div class="encode-item-meta">${statusBadge(undefined)}${classMeta(cls)}<span>${cls ? formatSize(cls.size) : ""}</span></div>
+        </div>
+        <div class="encode-item-actions">${addButton(file)}</div>
+      </div>
+    `
+  })
+  const vals = escapeHtml(JSON.stringify(f))
+  return c.html(`
+    <div class="encode-nas-summary">
+      <span>${rows.length} 本・${formatSize(total)}・${hours.toFixed(1)} 時間 (分類の調査時の値)</span>
+      <button type="button" class="encode-btn encode-btn-primary" hx-post="/encode/nas/enqueue" hx-vals='${vals}' hx-swap="none"
+        hx-confirm="絞り込んだ ${addable} 本 (ジョブの無いもの) をまとめて待ちに入れますか？" ${addable ? "" : "disabled"}>まとめて追加 (${addable} 本)</button>
+    </div>
+    ${items.join("") || `<p class="encode-empty">当てはまる動画がありません</p>`}
+    ${rows.length > NAS_LIMIT ? `<p class="encode-empty">先頭 ${NAS_LIMIT} 本を表示 (ほか ${rows.length - NAS_LIMIT} 本)</p>` : ""}
+  `)
+})
+
+encodeApp.post("/nas/enqueue", async (c) => {
+  const f = nasFilter(await c.req.parseBody())
+  const jobs = new Map(listJobs().map((j) => [j.file, j]))
+  const files = nasMatches(f, jobs).filter((r) => !r.job).map((r) => `videos/${r.name}`)
+  enqueueNewJobs(files)
+  return changed(c)
+})
+
+// ===== upload =====
+encodeApp.get("/upload", (c) => {
+  const files = listUploadFiles()
+  const probes = listProbes()
+  const jobs = new Map(listJobs().map((j) => [j.file, j]))
+  const items = files.map((file) => {
+    const key = `upload/${file.name}`
+    const job = jobs.get(key)
+    const probe = probes.get(key)
+    const meta = `<span>${formatSize(file.size)}</span>${probeMeta(probe)}`
+    if (job) return jobItem(job, meta, probe?.info?.video?.avgFps ?? 30)
+    return `
+      <div class="encode-item">
+        <div>
+          <p class="encode-item-name">${escapeHtml(file.name)}</p>
+          <div class="encode-item-meta">${statusBadge(undefined)}${meta}</div>
+        </div>
+        <div class="encode-item-actions">${addButton(key)}</div>
+      </div>
+    `
+  })
+  const addable = files.filter((f) => !jobs.has(`upload/${f.name}`)).length
+  return c.html(`
+    <div class="encode-nas-summary">
+      <span>upload に ${files.length} 本</span>
+      <button type="button" class="encode-btn encode-btn-primary" hx-post="/encode/jobs" hx-vals='{"all": "upload"}' hx-swap="none"
+        hx-confirm="ジョブの無い ${addable} 本をまとめて待ちに入れますか？" ${addable ? "" : "disabled"}>まとめて追加 (${addable} 本)</button>
+    </div>
+    ${items.join("") || `<p class="encode-empty">upload フォルダに動画がありません</p>`}
   `)
 })
 
@@ -153,14 +320,14 @@ function changed(c: Context) {
 
 encodeApp.post("/jobs", async (c) => {
   const form = await c.req.parseBody()
-  const files = listVideoFiles(encodePaths.uploadDir).map((f) => f.name)
-  if (form.all) {
-    enqueueNewJobs(files)
-  } else if (typeof form.file === "string" && files.includes(form.file)) {
-    enqueueJob(form.file)
-  } else {
-    return c.text("ファイルが見つかりません", 404)
+  if (form.all === "upload") {
+    enqueueNewJobs(listUploadFiles().map((f) => `upload/${f.name}`))
+    return changed(c)
   }
+  const file = typeof form.file === "string" ? form.file : ""
+  const src = sourcePath(file)
+  if (!src || !fs.existsSync(src)) return c.text("ファイルが見つかりません", 404)
+  enqueueJob(file)
   return changed(c)
 })
 
@@ -174,66 +341,55 @@ encodeApp.post("/jobs/:id{[0-9]+}/retry", (c) => {
   return changed(c)
 })
 
+encodeApp.post("/jobs/cancel-queued", (c) => {
+  cancelAllQueued()
+  return changed(c)
+})
+
 // ===== 詳細 (確認モーダルの右側) =====
-function metricRows(job: Job): string {
-  const r = job.result
-  if (!r) return ""
+function detailRows(job: Job): string {
   const rows: [string, string][] = []
-  rows.push(["判定", r.decision === "encoded" ? `<span class="encode-decision-encoded">結果を採用</span>` : `<span class="encode-decision-original">元を採用</span>`])
-  rows.push(["理由", escapeHtml(r.reason)])
-  rows.push(["元サイズ", `${formatSize(r.sourceSize)} (${r.sourceSize.toLocaleString()} B)`])
-  if (r.encodedSize) {
-    rows.push(["結果サイズ", `${formatSize(r.encodedSize)} (${r.encodedSize.toLocaleString()} B)`])
-    rows.push(["削減率", percentChange(r.sourceSize, r.encodedSize)])
+  const p = job.prepared
+  const r = job.result
+  if (p) {
+    const s = p.source
+    rows.push(["元動画", `${escapeHtml(s.formatName)} / ${escapeHtml(s.codec)} ${s.width}×${s.height} ${s.fps.toFixed(2)}fps${s.videoBitRate ? ` ${Math.round(s.videoBitRate / 1000)}kbps` : ""} / ${formatDuration(s.duration)} / ${formatSize(p.sourceSize)}<br>音声: ${escapeHtml(s.audio.join(", ") || "なし")}`])
+    rows.push(["準備", p.mustEncode ? `必ずエンコード: ${escapeHtml(p.mustEncode)}` : p.repairs.length ? `${escapeHtml(repairText(p.repairs))} (${formatSize(p.baseSize)})${p.notes.length ? `<br>${escapeHtml(p.notes.join(" / "))}` : ""}` : "直すところなし"])
+    if (p.timestampProblem) rows.push(["元の時刻", escapeHtml(p.timestampProblem)])
   }
-  const vm = r.metrics?.vmaf
-  if (vm) rows.push(["VMAF", `平均 ${vm.mean.toFixed(2)} / 調和平均 ${vm.harmonic.toFixed(2)}<br>下位5% ${vm.p5.toFixed(2)} / 下位1% ${vm.p1.toFixed(2)} / 最小 ${vm.min.toFixed(2)}`])
-  const xp = r.metrics?.xpsnr
-  if (xp) rows.push(["XPSNR", `Y ${xp.y.toFixed(2)} / U ${xp.u.toFixed(2)} / V ${xp.v.toFixed(2)} dB`])
-  if (r.crf) rows.push(["CRF", r.crf.scenes > 1 ? `${r.crf.min}〜${r.crf.max} (平均 ${r.crf.mean}、${r.crf.scenes} シーン)` : String(r.crf.min)])
-  rows.push(["所要時間", formatElapsed(job.elapsedMs)])
-  if (r.timings) rows.push(["内訳", Object.entries(r.timings).map(([k, v]) => `${escapeHtml(k)} ${formatElapsed(v * 1000)}`).join(" / ")])
-  if (r.frames) rows.push(["フレーム数", `元 ${r.frames.source} / 結果 ${r.frames.encoded}`])
-  if (r.durations) rows.push(["尺", `元 ${r.durations.source.toFixed(3)}秒 / 結果 ${r.durations.encoded.toFixed(3)}秒`])
-  rows.push(["元動画", r.originalPlayable ? "そのまま再生可・デコードエラーなし" : escapeHtml(r.originalNote ?? "再生に問題あり")])
-  if (r.outputFile) rows.push(["出力", `encoded/${escapeHtml(r.outputFile)}`])
+  if (r) {
+    rows.push(["直し方", `<strong>${escapeHtml(methodText(job))}</strong>`])
+    rows.push(["理由", escapeHtml(r.reason)])
+    rows.push(["サイズ", r.outputSize ? `${formatSize(r.sourceSize)} → ${formatSize(r.outputSize)} (${percentOf(r.sourceSize, r.outputSize)})` : `${formatSize(r.sourceSize)} (出力なし)`])
+    if (r.trials?.length) rows.push(["探索", r.trials.map((t) => `CRF ${t.crf}: VMAF ${t.vmaf.toFixed(2)} 見込み ${(t.estimate * 100).toFixed(0)}%`).join("<br>")])
+    rows.push(["所要時間", `${formatElapsed(job.elapsedMs)}${r.worker ? ` (${escapeHtml(workerLabel(r.worker))})` : ""}`])
+    if (r.timings) rows.push(["内訳", Object.entries(r.timings).map(([k, v]) => `${escapeHtml(k)} ${formatElapsed(v * 1000)}`).join(" / ")])
+    if (r.frames) rows.push(["フレーム数", `元 ${r.frames.source} / 結果 ${r.frames.encoded}`])
+    if (r.outputFile) rows.push(["出力", escapeHtml(r.outputFile)])
+  }
   return rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")
 }
 
 function settingsSummary(s: EncodeSettings): string {
-  if (s.method === "quick") {
-    return `速い方式 (1本1 CRF): サンプル ${s.sampleSeconds}秒の VMAF (${s.probingStat}) ≥ ${s.targetQuality}、SVT-AV1 preset ${s.preset}、CRF ${s.crfMin}〜${s.crfMax}、探索 最大${s.probes} 回、10bit、Opus ${s.audioBitrate}k${s.svtParams ? `、追加 ${s.svtParams}` : ""}`
-  }
-  if (s.method === "single-crf") {
-    return `7月方式 (1本1 CRF): サンプル VMAF 平均 ≥ ${s.targetQuality}、SVT-AV1 preset ${s.preset} (探索 ${s.probePreset})、CRF ${s.crfMin}〜${s.crfMax}、10bit、Opus ${s.audioBitrate}k`
-  }
-  return `Av1an シーンごと: ${s.targetMetric} ${s.targetQuality}〜${s.targetQuality + s.targetTolerance} (${s.probingStat})、SVT-AV1 preset ${s.preset} (探索 ${s.probePreset})、CRF ${s.crfMin}〜${s.crfMax}、探索 ${s.probes} 回、10bit、Opus ${s.audioBitrate}k${s.svtParams ? `、追加 ${s.svtParams}` : ""}`
+  return `VMAF ${s.targetQuality} (${s.sampleSeconds}秒のサンプルの平均) を満たす一番大きい CRF (${s.crfMin}〜${s.crfMax})、見込み ${Math.round(s.shrinkRatio * 100)}% 以下ならエンコード。SVT-AV1 preset ${s.preset}、10bit、${s.svtParams || "追加なし"}、短辺 ${s.maxShortSide} まで、${s.maxFps}fps まで。音声 ${s.audioMaxKbps}k まで`
 }
 
 encodeApp.get("/jobs/:id{[0-9]+}", (c) => {
   const job = getJob(Number(c.req.param("id")))
   if (!job) return c.notFound()
   const active = job.status === "running" || job.status === "queued"
-  const r = job.result
-  const scenes = r?.worstScenes?.length ? `
-    <h3>画質が低い場面 (押すとその位置で一時停止)</h3>
-    <div class="encode-scenes">
-      ${r.worstScenes.map((s) => `<button type="button" data-seek="${s.time}">${formatDuration(s.time)}.${Math.floor((s.time % 1) * 10)} (VMAF ${s.vmaf.toFixed(1)})</button>`).join("")}
-    </div>
-  ` : ""
   return c.html(`
     <div class="encode-detail" hx-get="/encode/jobs/${job.id}" hx-trigger="${active ? "every 3s, " : ""}encode-changed from:body" hx-swap="outerHTML">
-      <h2>${escapeHtml(job.file)}</h2>
+      <h2>${escapeHtml(shortName(job.file))}</h2>
       <div class="encode-detail-actions">
-        <span class="encode-status" data-status="${job.status}">${STATUS_LABELS[job.status]}${job.status === "running" ? ` ${escapeHtml(job.stage)} ${Math.floor(job.progress * 100)}%` : ""}</span>
+        ${statusBadge(job)}
         ${active
           ? `<button type="button" class="encode-btn" hx-post="/encode/jobs/${job.id}/cancel" hx-swap="none">キャンセル</button>`
-          : `<button type="button" class="encode-btn" hx-post="/encode/jobs/${job.id}/retry" hx-swap="none" hx-confirm="もう一度エンコードしますか？">${job.status === "done" ? "再エンコード" : "再試行"}</button>`}
+          : `<button type="button" class="encode-btn" hx-post="/encode/jobs/${job.id}/retry" hx-swap="none" hx-confirm="もう一度処理しますか？">${job.status === "done" ? "やり直す" : "再試行"}</button>`}
       </div>
       ${job.error ? `<p>${escapeHtml(job.error)}</p>` : ""}
-      ${r ? `<dl>${metricRows(job)}</dl>` : ""}
-      ${scenes}
-      ${job.settings ? `<h3>採用した設定</h3><p>${escapeHtml(settingsSummary(job.settings))}</p>` : ""}
+      <dl>${detailRows(job)}</dl>
+      ${job.settings ? `<h3>設定</h3><p>${escapeHtml(settingsSummary(job.settings))}</p>` : ""}
       <h3>ログ</h3>
       <pre class="encode-log">${escapeHtml(job.log || "(まだありません)")}</pre>
     </div>
@@ -241,31 +397,23 @@ encodeApp.get("/jobs/:id{[0-9]+}", (c) => {
 })
 
 // ===== 設定 =====
-const SETTING_FIELDS: { key: keyof EncodeSettings; label: string; hint: string; options?: [string, string][] }[] = [
-  { key: "method", label: "方式", hint: "速い方式は全体から集めた短いサンプルで CRF を決める (N100 で動画1分あたり数分)。Av1an はシーンごとに探す (1分あたり15〜30分)", options: [["quick", "速い方式 (サンプルで1本1 CRF)"], ["av1an", "Av1an (シーンごと・遅い)"], ["single-crf", "7月方式 (1本1 CRF)"]] },
-  { key: "targetMetric", label: "目標の指標 (Av1an)", hint: "VMAF は 0〜100、XPSNR は dB (40 前後)", options: [["vmaf", "VMAF"], ["xpsnr-weighted", "XPSNR (重み付き)"]] },
-  { key: "targetQuality", label: "目標値", hint: "VMAF。上げると画質優先 (サイズは大きく)、下げるとサイズ優先。劣化が見えたら上げる" },
-  { key: "targetTolerance", label: "許容幅", hint: "目標値〜目標値+許容幅 に収まる CRF を探す" },
-  { key: "probingStat", label: "サンプル・シーン内の判定方法", hint: "mean = 平均。percentile=5 = 悪い方から5%のフレームで判定 (厳しい)" },
-  { key: "preset", label: "SVT-AV1 プリセット", hint: "小さいほど遅く高圧縮。速い方式: 6 (8 にすると約2倍速いが同じ画質で1割ほど大きい)" },
-  { key: "probePreset", label: "探索用プリセット", hint: "探索の試しエンコード用。速いほど探索は早いが目安は粗くなる" },
-  { key: "crfMin", label: "CRF 下限", hint: "" },
+const SETTING_FIELDS: { key: keyof EncodeSettings; label: string; hint: string }[] = [
+  { key: "targetQuality", label: "目標の VMAF", hint: "元と比べたサンプルの VMAF 平均。これを満たす一番大きい CRF を探す" },
+  { key: "crfMin", label: "CRF 下限", hint: "ここでも目標に届かなければ元のまま (再生できない形式は必ずエンコード)" },
   { key: "crfMax", label: "CRF 上限", hint: "" },
-  { key: "probes", label: "探索回数", hint: "速い方式は最大回数 (多くは3回で決まる)。Av1an はシーンごと" },
-  { key: "sampleSeconds", label: "サンプルの長さ (秒・速い方式)", hint: "全体から1秒ずつ均等に集める。長いほど CRF の見積もりは正確だが探索に時間がかかる" },
-  { key: "workers", label: "並列シーン数", hint: "1 本あたりメモリ約 1.5GB (1080p)" },
-  { key: "svtParams", label: "SVT-AV1 追加パラメータ", hint: "例: --tune 0 --enable-variance-boost 1" },
-  { key: "audioBitrate", label: "音声 Opus kbps", hint: "" },
-  { key: "keepRatio", label: "元を採用する大きさ", hint: "結果が元のこの倍率以上なら「縮まない」として元を採用 (0.95 = 5% 未満しか減らない)" },
+  { key: "shrinkRatio", label: "エンコードする見込みの大きさ", hint: "見込みが元のこの倍率以下ならエンコード (0.7 = 70%)" },
+  { key: "preset", label: "SVT-AV1 プリセット", hint: "小さいほど遅く高圧縮。探索も本番も同じ" },
+  { key: "sampleSeconds", label: "サンプルの長さ (秒)", hint: "全体から1秒ずつ均等に集める" },
+  { key: "svtParams", label: "SVT-AV1 追加パラメータ", hint: "例: tune=0 (見た目の画質向け)" },
+  { key: "audioMaxKbps", label: "音声の上限 kbps", hint: "これ以下の aac/opus/mp3 はそのまま、それ以外は Opus。ステレオまで" },
+  { key: "maxShortSide", label: "解像度の上限 (短辺)", hint: "" },
+  { key: "maxFps", label: "fps の上限", hint: "" },
 ]
 
 function settingsForm(settings: EncodeSettings, message = "") {
   const fields = SETTING_FIELDS.map((f) => {
     const value = String(settings[f.key])
-    const input = f.options
-      ? `<select name="${f.key}">${f.options.map(([v, l]) => `<option value="${v}"${v === value ? " selected" : ""}>${l}</option>`).join("")}</select>`
-      : `<input name="${f.key}" value="${escapeHtml(value)}"${typeof settings[f.key] === "number" ? ` inputmode="decimal"` : ""}>`
-    return `<label>${f.label}${input}${f.hint ? `<small>${f.hint}</small>` : ""}</label>`
+    return `<label>${f.label}<input name="${f.key}" value="${escapeHtml(value)}"${typeof settings[f.key] === "number" ? ` inputmode="decimal"` : ""}>${f.hint ? `<small>${f.hint}</small>` : ""}</label>`
   }).join("")
   return `
     <form class="encode-settings-form" hx-post="/encode/settings" hx-swap="outerHTML">
@@ -273,7 +421,8 @@ function settingsForm(settings: EncodeSettings, message = "") {
       <div class="encode-settings-actions">
         <button type="submit" class="encode-btn encode-btn-primary">保存</button>
         <button type="button" class="encode-btn" hx-post="/encode/settings/reset" hx-target="closest form" hx-swap="outerHTML" hx-confirm="既定値に戻しますか？">既定値に戻す</button>
-        <span>${escapeHtml(message || "変更は次に開始するジョブから使われます")}</span>
+        <button type="button" class="encode-btn" hx-post="/encode/jobs/cancel-queued" hx-swap="none" hx-confirm="待ちのジョブを全部キャンセルしますか？ (実行中のものはそのまま)">待ちを全部キャンセル</button>
+        <span>${escapeHtml(message || "変更は次に始めるジョブから使われます")}</span>
       </div>
     </form>
   `
@@ -301,10 +450,104 @@ encodeApp.post("/settings/reset", (c) => {
   return c.html(settingsForm(settings, "既定値に戻しました"))
 })
 
-// 元動画・エンコード結果の配信 (Range 対応)
-encodeApp.get("/media/:root{upload|encoded}/:path{.+}", (c) => {
-  const dir = c.req.param("root") === "upload" ? encodePaths.uploadDir : encodePaths.outputDir
+// 元動画・結果の配信 (Range 対応)。upload/… encoded/… videos/…
+encodeApp.get("/media/:path{.+}", (c) => {
   // param は Hono がデコード済み
-  const file = resolveInside(dir, c.req.param("path"))
+  const file = mediaPath(c.req.param("path"))
   return file ? sendFile(c, file) : c.notFound()
+})
+
+// ===== デスクトップ PC のワーカー用の API (トークンが必要) =====
+const WORKER_TOKEN = process.env.ENCODE_WORKER_TOKEN ?? ""
+
+encodeApp.use("/worker/*", async (c, next) => {
+  if (!WORKER_TOKEN || c.req.header("x-encode-token") !== WORKER_TOKEN) return c.json({ error: "forbidden" }, 403)
+  const name = c.req.header("x-encode-worker") ?? ""
+  if (!/^[a-z0-9-]{1,32}$/.test(name) || name.startsWith("server")) return c.json({ error: "bad worker name" }, 400)
+  await next()
+})
+
+function workerName(c: Context) {
+  return c.req.header("x-encode-worker")!
+}
+
+// ワーカーの持っている実行中のジョブ (無ければ null)
+function ownedJob(c: Context): Job | null {
+  const job = getJob(Number(c.req.param("id")))
+  return job && job.status === "running" && job.phase === "encode" && job.worker === workerName(c) ? job : null
+}
+
+function baseFileOf(job: Job): string | null {
+  return job.prepared?.base === "repaired" ? path.join(workDirFor(job.id), BASE_FILE) : sourcePath(job.file)
+}
+
+encodeApp.post("/worker/claim", (c) => {
+  const name = workerName(c)
+  writeHeartbeat(name, "待機中")
+  const job = claimNextJob("encode", name, loadSettings())
+  if (!job) return c.json({ job: null, pending: countQueued() + countRunning("prepare"), wakeSentAt: getMarker("wake_sent_at") })
+  const base = baseFileOf(job)
+  if (!base || !fs.existsSync(base)) {
+    finishJob(job.id, "failed", { error: "準備したファイルがありません (再試行してください)", elapsedMs: job.elapsedMs })
+    return c.json({ job: null, pending: countQueued(), wakeSentAt: 0 })
+  }
+  writeHeartbeat(name, `#${job.id} を処理中`)
+  appendLog(job.id, `[${new Date().toLocaleString("ja-JP", { hour12: false })}] ${workerLabel(name)} が判定・エンコードを担当\n`)
+  return c.json({ job: { id: job.id, file: job.file, settings: job.settings, prepared: job.prepared, sourceSize: fs.statSync(base).size, sourceName: path.basename(base) }, pending: 0 })
+})
+
+encodeApp.get("/worker/jobs/:id{[0-9]+}/source", (c) => {
+  const job = ownedJob(c)
+  const base = job && baseFileOf(job)
+  return base ? sendFile(c, base) : c.json({ error: "not yours" }, 409)
+})
+
+encodeApp.post("/worker/jobs/:id{[0-9]+}/progress", async (c) => {
+  const job = ownedJob(c)
+  if (!job) return c.json({ error: "not yours" }, 409)
+  const body = (await c.req.json()) as { stage?: string; progress?: number; log?: string }
+  if (body.log) appendLog(job.id, body.log)
+  updateProgress(job.id, job.worker!, String(body.stage ?? "").slice(0, 200), Math.max(0, Math.min(1, Number(body.progress) || 0)), job.elapsedMs)
+  writeHeartbeat(job.worker!, `#${job.id} を処理中`)
+  return c.json({ cancel: job.cancelRequested })
+})
+
+encodeApp.put("/worker/jobs/:id{[0-9]+}/output", async (c) => {
+  const job = ownedJob(c)
+  if (!job) return c.json({ error: "not yours" }, 409)
+  const body = c.req.raw.body
+  if (!body) return c.json({ error: "empty" }, 400)
+  const dest = path.join(workDirFor(job.id), `remote-output.mp4`)
+  fs.mkdirSync(path.dirname(dest), { recursive: true })
+  await pipeline(Readable.fromWeb(body as never), fs.createWriteStream(dest))
+  const expected = Number(c.req.header("content-length"))
+  if (expected && fs.statSync(dest).size !== expected) {
+    fs.rmSync(dest, { force: true })
+    return c.json({ error: "size mismatch" }, 400)
+  }
+  return c.json({ ok: true })
+})
+
+encodeApp.post("/worker/jobs/:id{[0-9]+}/finish", async (c) => {
+  const job = ownedJob(c)
+  if (!job) return c.json({ error: "not yours" }, 409)
+  const body = (await c.req.json()) as { status: "done" | "failed" | "canceled"; outcome?: Omit<EncodeOutcome, "output">; error?: string; elapsedMs?: number; log?: string }
+  if (body.log) appendLog(job.id, body.log)
+  const elapsedMs = job.elapsedMs + (Number(body.elapsedMs) || 0)
+  writeHeartbeat(job.worker!, "待機中")
+  if (body.status !== "done" || !body.outcome) {
+    finishJob(job.id, body.status === "canceled" ? "canceled" : "failed", { error: body.error ?? "PC のワーカーで失敗", elapsedMs })
+    if (body.status === "canceled") fs.rmSync(workDirFor(job.id), { recursive: true, force: true })
+    return c.json({ ok: true })
+  }
+  try {
+    const remote = path.join(workDirFor(job.id), "remote-output.mp4")
+    const result = await completeJob(job, body.outcome, body.outcome.decision === "encoded" ? remote : null, job.worker!, elapsedMs)
+    appendLog(job.id, `[${new Date().toLocaleString("ja-JP", { hour12: false })}] 完了: ${result.reason}${result.outputFile ? ` → ${result.outputFile}` : ""}\n`)
+    return c.json({ ok: true })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    finishJob(job.id, "failed", { error: message, elapsedMs })
+    return c.json({ error: message }, 500)
+  }
 })

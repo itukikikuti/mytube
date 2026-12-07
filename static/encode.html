@@ -56,16 +56,89 @@
     <header id="encode-header">
       <div id="encode-header-bar">
         <h1>エンコード</h1>
-        <button type="button" class="encode-btn encode-btn-primary" hx-post="/encode/jobs" hx-vals='{"all": "1"}' hx-swap="none"
-          hx-confirm="まだエンコードしていない動画をすべて待ちに入れますか？"><i data-lucide="play"></i>全部エンコード</button>
         <button type="button" class="encode-btn" id="encode-settings-toggle" aria-expanded="false" aria-controls="encode-settings"><i data-lucide="settings"></i>設定</button>
         <a href="/" id="encode-back"><i data-lucide="arrow-left"></i>一覧へ</a>
       </div>
       <div id="encode-settings" hx-get="/encode/settings" hx-trigger="load"></div>
       <div id="encode-summary"></div>
+      <nav id="encode-tabs" role="tablist">
+        <button type="button" role="tab" data-tab="jobs" class="is-active">ジョブ</button>
+        <button type="button" role="tab" data-tab="nas">NAS の動画</button>
+        <button type="button" role="tab" data-tab="upload">upload</button>
+      </nav>
     </header>
 
-    <div id="encode-list" hx-get="/encode/list" hx-trigger="load, every 3s [document.visibilityState === 'visible'], encode-changed from:body"></div>
+    <section class="encode-tab" data-tab-panel="jobs">
+      <form class="encode-filter" id="encode-jobs-filter">
+        <select name="status" aria-label="状態">
+          <option value="all">すべて</option>
+          <option value="active">待ち・実行中</option>
+          <option value="done">完了</option>
+          <option value="failed">失敗</option>
+          <option value="canceled">キャンセル</option>
+        </select>
+      </form>
+      <div id="encode-list" class="encode-list" hx-get="/encode/list" hx-include="#encode-jobs-filter"
+        hx-trigger="load, every 3s [document.visibilityState === 'visible' &amp;&amp; window.encodeTab === 'jobs'], encode-changed from:body, change from:#encode-jobs-filter"></div>
+    </section>
+
+    <section class="encode-tab" data-tab-panel="nas" hidden>
+      <form class="encode-filter" id="encode-nas-filter">
+        <label>区分
+          <select name="cat">
+            <option value="A" selected>A 必ず直す (271)</option>
+            <option value="B1">B1 価値大</option>
+            <option value="B2">B2 価値あり</option>
+            <option value="C">C 変換しない</option>
+            <option value="D">D もとから AV1</option>
+            <option value="none">未分類</option>
+            <option value="all">すべて</option>
+          </select>
+        </label>
+        <label>理由
+          <select name="reason">
+            <option value="">すべて</option>
+            <option value="ptsdts">時刻 (B フレームで pts=dts)</option>
+            <option value="dup">時刻 (pts 重複)</option>
+            <option value="mkv">mkv</option>
+            <option value="mpeg4">映像 MPEG-4</option>
+          </select>
+        </label>
+        <label>解像度
+          <select name="res">
+            <option value="">すべて</option>
+            <option value="400">≤400p</option>
+            <option value="480">480p</option>
+            <option value="720">720p</option>
+            <option value="1080">1080p</option>
+            <option value="2160">1080p より上</option>
+          </select>
+        </label>
+        <label>ジョブ
+          <select name="job">
+            <option value="none" selected>未登録</option>
+            <option value="has">登録済み</option>
+            <option value="all">すべて</option>
+          </select>
+        </label>
+        <label>並び
+          <select name="sort">
+            <option value="class">分類の順 (よく減る順)</option>
+            <option value="short">短い順</option>
+            <option value="long">長い順</option>
+            <option value="big">大きい順</option>
+            <option value="name">名前順</option>
+          </select>
+        </label>
+        <label class="encode-filter-q">名前<input name="q" type="search" placeholder="名前で絞り込み"></label>
+      </form>
+      <div id="encode-nas" class="encode-list" hx-get="/encode/nas" hx-include="#encode-nas-filter"
+        hx-trigger="encode-tab-nas from:body, change from:#encode-nas-filter, input changed delay:400ms from:#encode-nas-filter input, encode-changed from:body"></div>
+    </section>
+
+    <section class="encode-tab" data-tab-panel="upload" hidden>
+      <div id="encode-upload" class="encode-list" hx-get="/encode/upload" hx-trigger="encode-tab-upload from:body, encode-changed from:body"></div>
+    </section>
 
     <script type="module" src="/static/encode.js"></script>
   </body>

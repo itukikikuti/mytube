@@ -1,21 +1,37 @@
-// エンコード用ワーカー (Web とは別のプロセス/コンテナで動かす)
+// エンコード用ワーカー (サーバー。Web とは別のコンテナで動かす)
+// - 準備: 待ちのジョブの元動画を調べて、画質を落とさずに直せるところを直す (サーバーだけ。MP4Box を使う)
+// - エンコード: 準備の済んだジョブを1本ずつ、低優先度 (nice) で処理する。デスクトップ PC のワーカー (remote-worker.ts) と同じ待ち行列から取り合う
+// - PC が連絡してこない間に待ちがあれば Wake-on-LAN で起こす
 // - upload の動画を解析 (ffprobe) して一覧用にキャッシュする
-// - エンコード待ちのジョブを1本ずつ、低優先度 (nice) で処理する
-// - 再起動したら、実行中だったジョブを続きから再開する (av1an の作業フォルダを残しておく)
+import dgram from "node:dgram"
 import fs from "node:fs"
 import os from "node:os"
+import path from "node:path"
 import { encodePaths } from "./config.js"
+import { completeJob } from "./complete.js"
 import {
-  appendLog, claimNextJob, encodeDb, finishJob, isCancelRequested, listProbes, loadSettings,
-  markRestartHandled, requeueInterruptedJobs, saveProbe, updateProgress, writeHeartbeat, type Job,
+  appendLog, claimNextJob, countQueued, countRunning, encodeDb, finishJob, finishPrepare, getMarker, isCancelRequested, listProbes, loadSettings,
+  markRestartHandled, readHeartbeats, requeueJobsOf, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
 } from "./db.js"
-import { listVideoFiles } from "./files.js"
-import { runPipeline, workDirFor } from "./pipeline.js"
+import { checkTools, evaluateAndEncode, type JobContext } from "./pipeline.js"
 import { probeMedia } from "./probe.js"
 import { CanceledError } from "./process.js"
+import { BASE_FILE, prepareSource } from "./repair.js"
+import { listUploadFiles, sourcePath, splitJobFile, workDirFor } from "./sources.js"
 
 const POLL_MS = 3000
 const SCAN_MS = 30_000
+// 準備を先に済ませておく本数 (PC がすぐ取れるように。直したファイルはサーバーの作業フォルダに置くので多くしすぎない)
+const PREPARE_AHEAD = 2
+const PREP_WORKER = "server-prep"
+const ENCODE_WORKER = "server"
+// PC のワーカー: これだけ連絡が無ければ、持っていたジョブを待ちに戻す
+const REMOTE_STALE_MS = 5 * 60_000
+// Wake-on-LAN (環境変数 ENCODE_WAKE_MAC があるときだけ)
+const WAKE_MAC = process.env.ENCODE_WAKE_MAC ?? ""
+const WAKE_ADDRESS = process.env.ENCODE_WAKE_ADDRESS ?? "255.255.255.255"
+const REMOTE_WORKER = process.env.ENCODE_REMOTE_WORKER ?? "pc"
+const WAKE_INTERVAL_MS = 20 * 60_000
 
 function lowerPriority() {
   try {
@@ -30,79 +46,161 @@ function timestamp() {
 // upload の新しいファイル・変わったファイルだけ解析する
 async function scanUploads() {
   const probes = listProbes()
-  for (const file of listVideoFiles(encodePaths.uploadDir)) {
-    const cached = probes.get(file.name)
+  for (const file of listUploadFiles()) {
+    const key = `upload/${file.name}`
+    const cached = probes.get(key)
     if (cached && cached.size === file.size && cached.mtime === file.mtime) continue
     try {
-      const info = await probeMedia(`${encodePaths.uploadDir}/${file.name}`)
-      saveProbe({ file: file.name, size: file.size, mtime: file.mtime, info, error: null })
+      const info = await probeMedia(path.join(encodePaths.uploadDir, file.name))
+      saveProbe({ file: key, size: file.size, mtime: file.mtime, info, error: null })
     } catch (err) {
-      saveProbe({ file: file.name, size: file.size, mtime: file.mtime, info: null, error: err instanceof Error ? err.message : String(err) })
+      saveProbe({ file: key, size: file.size, mtime: file.mtime, info: null, error: err instanceof Error ? err.message : String(err) })
     }
   }
 }
 
-async function processJob(job: Job) {
+// ログ・進捗・キャンセルを DB に結びつける
+function jobContext(job: Job, worker: string): { ctx: JobContext; controller: AbortController; elapsed: () => number; stop: () => void } {
   const controller = new AbortController()
   const runStart = Date.now()
   const elapsed = () => job.elapsedMs + (Date.now() - runStart)
-  const log = (text: string) => {
-    console.log(`[job ${job.id}] ${text}`)
-    appendLog(job.id, `[${timestamp()}] ${text}\n`)
-  }
   let lastWrite = 0
-  const progress = (stage: string, value: number) => {
-    // 書き込みすぎないよう 2秒に1回まで
-    const now = Date.now()
-    if (now - lastWrite < 2000 && value < 1) return
-    lastWrite = now
-    updateProgress(job.id, stage, Math.max(0, Math.min(1, value)), elapsed())
+  const ctx: JobContext = {
+    signal: controller.signal,
+    log: (text) => {
+      console.log(`[job ${job.id}] ${text}`)
+      appendLog(job.id, `[${timestamp()}] ${text}\n`)
+    },
+    progress: (stage, value) => {
+      // 書き込みすぎないよう 2秒に1回まで
+      const now = Date.now()
+      if (now - lastWrite < 2000 && value < 1) return
+      lastWrite = now
+      updateProgress(job.id, worker, stage, Math.max(0, Math.min(1, value)), elapsed())
+    },
   }
-  const cancelWatcher = setInterval(() => {
+  const watcher = setInterval(() => {
     if (isCancelRequested(job.id)) controller.abort()
   }, 2000)
+  return { ctx, controller, elapsed, stop: () => clearInterval(watcher) }
+}
 
-  const work = workDirFor(job)
+function failOrCancel(job: Job, err: unknown, ctx: JobContext, elapsedMs: number) {
+  if (err instanceof CanceledError) {
+    ctx.log("キャンセルしました")
+    finishJob(job.id, "canceled", { elapsedMs })
+    fs.rmSync(workDirFor(job.id), { recursive: true, force: true })
+  } else {
+    const message = err instanceof Error ? err.message : String(err)
+    ctx.log(`失敗: ${message}`)
+    finishJob(job.id, "failed", { error: message, elapsedMs })
+  }
+}
+
+async function prepareJob(job: Job) {
+  const { ctx, elapsed, stop } = jobContext(job, PREP_WORKER)
+  const work = workDirFor(job.id)
   if (job.restart) {
-    // 最初から (または再試行): 前回の作業フォルダを消す
     fs.rmSync(work, { recursive: true, force: true })
     markRestartHandled(job.id)
-    log(`開始: ${job.file} (${job.attempts} 回目)`)
-  } else {
-    log(`再開: ${job.file}`)
   }
-  const settings = job.settings!
-  log(`設定: ${JSON.stringify(settings)}`)
-
+  ctx.log(`準備を開始: ${job.file} (${job.attempts} 回目)`)
   try {
-    const result = await runPipeline(job, settings, { signal: controller.signal, log, progress })
-    finishJob(job.id, "done", { result, elapsedMs: elapsed() })
-    fs.rmSync(work, { recursive: true, force: true })
-    log(`完了 (${Math.round(elapsed() / 1000)} 秒)`)
+    const src = sourcePath(job.file)
+    if (!src || !fs.existsSync(src)) throw new Error(`元動画がありません: ${job.file}`)
+    ctx.progress("元動画を調べて直す", 0)
+    const prepared = await prepareSource(src, splitJobFile(job.file)!.rel, work, job.settings!.audioMaxKbps, ctx)
+    finishPrepare(job.id, prepared, elapsed())
+    ctx.log(`準備が終わった (${Math.round(elapsed() / 1000)} 秒)`)
   } catch (err) {
-    if (err instanceof CanceledError) {
-      log("キャンセルしました")
-      finishJob(job.id, "canceled", { elapsedMs: elapsed() })
-      fs.rmSync(work, { recursive: true, force: true })
-    } else {
-      const message = err instanceof Error ? err.message : String(err)
-      log(`失敗: ${message}`)
-      finishJob(job.id, "failed", { error: message, elapsedMs: elapsed() })
-    }
+    failOrCancel(job, err, ctx, elapsed())
   } finally {
-    clearInterval(cancelWatcher)
+    stop()
+  }
+}
+
+async function encodeJob(job: Job) {
+  const { ctx, elapsed, stop } = jobContext(job, ENCODE_WORKER)
+  const work = workDirFor(job.id)
+  const encWork = path.join(work, `enc-${ENCODE_WORKER}`)
+  fs.rmSync(encWork, { recursive: true, force: true })
+  ctx.log(`判定・エンコードを開始 (サーバー)`)
+  try {
+    const prep = job.prepared!
+    const base = prep.base === "repaired" ? path.join(work, BASE_FILE) : sourcePath(job.file)
+    if (!base || !fs.existsSync(base)) throw new Error("準備したファイルがありません (再試行してください)")
+    const outcome = await evaluateAndEncode(base, prep, job.settings!, encWork, ctx)
+    const result = await completeJob(job, outcome, outcome.output ?? null, ENCODE_WORKER, elapsed())
+    ctx.log(`完了: ${result.reason}${result.outputFile ? ` → ${result.outputFile}` : ""} (${Math.round(elapsed() / 1000)} 秒)`)
+  } catch (err) {
+    failOrCancel(job, err, ctx, elapsed())
+    fs.rmSync(encWork, { recursive: true, force: true })
+  } finally {
+    stop()
+  }
+}
+
+function sendWake(mac: string, address: string): Promise<void> {
+  const hex = mac.replace(/[^0-9a-f]/gi, "")
+  if (hex.length !== 12) return Promise.reject(new Error(`MAC アドレスが不正: ${mac}`))
+  const macBytes = Buffer.from(hex, "hex")
+  const packet = Buffer.concat([Buffer.alloc(6, 0xff), ...Array.from({ length: 16 }, () => macBytes)])
+  return new Promise((resolve, reject) => {
+    const socket = dgram.createSocket("udp4")
+    socket.once("error", reject)
+    socket.bind(() => {
+      socket.setBroadcast(true)
+      socket.send(packet, 9, address, (err) => {
+        socket.close()
+        if (err) reject(err)
+        else resolve()
+      })
+    })
+  })
+}
+
+// 待ちがあるのに PC が連絡してこない (休止中) なら起こす。PC が持ったまま連絡の無いジョブは待ちに戻す
+async function superviseRemote() {
+  const stale = requeueStaleJobs(REMOTE_STALE_MS)
+  if (stale) console.log(`連絡の無い PC のジョブ ${stale} 件を待ちに戻しました`)
+  if (!WAKE_MAC) return
+  const pending = countQueued()
+  if (!pending) return
+  const beat = readHeartbeats().find((b) => b.name === REMOTE_WORKER)
+  if (beat && Date.now() - beat.at < 3 * 60_000) return
+  if (Date.now() - getMarker("wake_sent_at") < WAKE_INTERVAL_MS) return
+  try {
+    await sendWake(WAKE_MAC, WAKE_ADDRESS)
+    setMarker("wake_sent_at", Date.now())
+    console.log(`${REMOTE_WORKER} に Wake-on-LAN を送りました (${WAKE_ADDRESS}、待ち ${pending} 件)`)
+  } catch (err) {
+    console.error("Wake-on-LAN の送信に失敗:", err)
   }
 }
 
 let stopping = false
 
+async function loop(name: string, step: () => Promise<boolean>) {
+  while (!stopping) {
+    let worked = false
+    try {
+      worked = await step()
+    } catch (err) {
+      console.error(`${name} で失敗:`, err)
+    }
+    if (!worked) await new Promise((resolve) => setTimeout(resolve, POLL_MS))
+  }
+}
+
 async function main() {
   lowerPriority()
   encodeDb()
   fs.mkdirSync(encodePaths.outputDir, { recursive: true })
-  console.log(`エンコードワーカー起動: upload=${encodePaths.uploadDir} encoded=${encodePaths.outputDir} db=${encodePaths.dbPath}`)
-  const resumed = requeueInterruptedJobs()
-  if (resumed) console.log(`前回中断したジョブ ${resumed} 件を再開します`)
+  console.log(`エンコードワーカー起動: upload=${encodePaths.uploadDir} videos=${encodePaths.videosDir} encoded=${encodePaths.outputDir} db=${encodePaths.dbPath}`)
+  const missing = await checkTools(["ffmpeg", "ffprobe", "MP4Box"])
+  if (missing.length) console.error(`見つからないコマンド: ${missing.join(", ")}`)
+  const resumed = requeueJobsOf(PREP_WORKER) + requeueJobsOf(ENCODE_WORKER)
+  if (resumed) console.log(`前回中断したジョブ ${resumed} 件を待ちに戻しました`)
 
   // 解析はエンコード中も並行して行う (新しく置いた動画がすぐ一覧に出るように)
   let scanning = false
@@ -117,24 +215,41 @@ async function main() {
   }
   scan()
   setInterval(scan, SCAN_MS)
-  writeHeartbeat()
-  setInterval(writeHeartbeat, 10_000)
+  let state = "待機中"
+  const beat = () => writeHeartbeat(ENCODE_WORKER, state)
+  beat()
+  setInterval(beat, 10_000)
+  const supervise = () => superviseRemote().catch((err) => console.error(err))
+  setTimeout(supervise, 10_000)
+  setInterval(supervise, 60_000)
 
-  while (!stopping) {
-    const job = claimNextJob(loadSettings())
-    if (job) {
-      await processJob(job)
-      continue
+  // 準備とエンコードは別々に回す (準備は読み書きが主で、エンコード中でも PC の分を先に用意できる)
+  void loop("準備", async () => {
+    if (countQueued("encode") >= PREPARE_AHEAD) return false
+    const job = claimNextJob("prepare", PREP_WORKER, loadSettings())
+    if (!job) return false
+    await prepareJob(job)
+    return true
+  })
+  void loop("エンコード", async () => {
+    const job = claimNextJob("encode", ENCODE_WORKER, loadSettings())
+    if (!job) {
+      state = countRunning("prepare") ? "準備中" : "待機中"
+      return false
     }
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS))
-  }
+    state = `#${job.id} を処理中`
+    beat()
+    await encodeJob(job)
+    state = "待機中"
+    return true
+  })
 }
 
-// 停止時 (docker stop) は実行中のジョブを「実行中」のまま残し、次の起動時に続きから再開する
+// 停止時 (docker stop) は実行中のジョブを「実行中」のまま残し、次の起動時に待ちに戻す
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, () => {
     stopping = true
-    console.log("停止します (実行中のジョブは次回起動時に再開)")
+    console.log("停止します (実行中のジョブは次回起動時に待ちに戻します)")
     process.exit(0)
   })
 }

@@ -3,43 +3,6 @@ import path from "node:path"
 import { Readable } from "node:stream"
 import type { Context } from "hono"
 import { getMimeType } from "hono/utils/mime"
-import { VIDEO_EXTS } from "./config.js"
-
-export type UploadFile = { name: string; size: number; mtime: number }
-
-// upload フォルダ内の動画を (サブフォルダも含めて) 列挙する。name は upload からの相対パス
-export function listVideoFiles(dir: string): UploadFile[] {
-  const result: UploadFile[] = []
-  const walk = (rel: string) => {
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(path.join(dir, rel), { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue
-      const childRel = rel ? `${rel}/${entry.name}` : entry.name
-      if (entry.isDirectory()) {
-        walk(childRel)
-      } else if (entry.isFile() && VIDEO_EXTS.has(path.extname(entry.name).toLowerCase())) {
-        try {
-          const stat = fs.statSync(path.join(dir, childRel))
-          result.push({ name: childRel, size: stat.size, mtime: Math.floor(stat.mtimeMs) })
-        } catch {}
-      }
-    }
-  }
-  walk("")
-  return result.sort((a, b) => a.name.localeCompare(b.name, "ja"))
-}
-
-// 相対パスを dir の中に限定して解決する (.. などで外に出るものは null)
-export function resolveInside(dir: string, rel: string): string | null {
-  if (!rel || rel.includes("\0")) return null
-  const full = path.resolve(dir, rel)
-  return full.startsWith(dir + path.sep) ? full : null
-}
 
 // URL 用に相対パスの各要素をエンコードする (# や ? を含むファイル名でも壊れないように)
 export function encodePathSegments(rel: string): string {

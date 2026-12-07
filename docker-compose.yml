@@ -6,24 +6,32 @@ services:
     environment:
       - PORT=3000
       - TZ=Asia/Tokyo
+      # デスクトップ PC のエンコードワーカーが使う API の合言葉 (.env に置く。無ければ API は使えない)
+      - ENCODE_WORKER_TOKEN=${ENCODE_WORKER_TOKEN:-}
     volumes:
       - ./data:/app/data
       - nasvideos:/app/videos
-      # エンコード確認画面 (/encode) 用。Web からは読むだけ
+      # エンコード確認画面 (/encode) 用。upload は読むだけ。encoded には PC のワーカーから受け取った結果を置く
       - ./upload:/app/upload:ro
-      - ./encoded:/app/encoded:ro
+      - ./encoded:/app/encoded
     restart: unless-stopped
 
-  # エンコード用ワーカー (upload の動画を AV1 にして encoded に出す。1本ずつ・低優先度)
+  # エンコード用ワーカー (upload・NAS の動画を直す/AV1 にする。結果は encoded・NAS の Videos/encoded へ。1本ずつ・低優先度)
+  # NAS は Web と同じ常設のボリュームを使う (一時的な CIFS マウントは作らない)。元の動画は消さない・動かさない
+  # デスクトップ PC を Wake-on-LAN で起こすため、ホストのネットワークを使う (ブリッジからは LAN へ一斉送信できない)
   encoder:
     build:
       context: .
       dockerfile: Dockerfile.encoder
     init: true
+    network_mode: host
     environment:
       - TZ=Asia/Tokyo
+      - ENCODE_WAKE_MAC=${ENCODE_WAKE_MAC:-}
+      - ENCODE_WAKE_ADDRESS=${ENCODE_WAKE_ADDRESS:-255.255.255.255}
     volumes:
       - ./data:/app/data
+      - nasvideos:/app/videos
       - ./upload:/app/upload:ro
       - ./encoded:/app/encoded
     restart: unless-stopped

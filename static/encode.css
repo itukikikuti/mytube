@@ -137,7 +137,84 @@
   color: var(--text-muted);
 }
 
+/* ===== タブ・絞り込み ===== */
+#encode-tabs {
+  display: flex;
+  gap: 8px;
+}
+
+#encode-tabs button {
+  padding: 7px 16px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-muted);
+  background: var(--bg);
+  box-shadow: var(--shadow-convex-sm);
+  cursor: pointer;
+}
+
+#encode-tabs button.is-active {
+  color: var(--accent-strong);
+  box-shadow: var(--shadow-concave-sm);
+}
+
+.encode-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.encode-filter label {
+  display: grid;
+  gap: 4px;
+}
+
+.encode-filter-q {
+  flex: 1 1 200px;
+}
+
+.encode-filter select,
+.encode-filter input {
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  background: var(--bg);
+  box-shadow: var(--shadow-convex-sm);
+  outline: none;
+}
+
+.encode-nas-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.encode-item-reason {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.encode-cat {
+  font-weight: 900;
+  color: var(--accent-strong);
+}
+
 /* ===== 一覧 ===== */
+.encode-list,
 #encode-list {
   display: grid;
   gap: 14px;

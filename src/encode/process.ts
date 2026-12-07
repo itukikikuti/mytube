@@ -18,11 +18,13 @@ export class CanceledError extends Error {
 
 const MAX_CAPTURE = 4 * 1024 * 1024
 
-// 外部コマンドを実行する。中断されたらプロセスグループごと終了させる (av1an の子プロセスも止めるため)
+const WINDOWS = process.platform === "win32"
+
+// 外部コマンドを実行する。中断されたらプロセスグループごと終了させる (Windows はプロセスを直接終了させる)
 export function run(cmd: string, args: string[], options: RunOptions = {}): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) return reject(new CanceledError())
-    const child = spawn(cmd, args, { cwd: options.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] })
+    const child = spawn(cmd, args, { cwd: options.cwd, detached: !WINDOWS, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
     let stdout = ""
     let stderr = ""
     const lineReader = (onLine?: (line: string) => void) => {
@@ -55,6 +57,10 @@ export function run(cmd: string, args: string[], options: RunOptions = {}): Prom
       errLines.push(chunk)
     })
     const kill = () => {
+      if (WINDOWS) {
+        child.kill()
+        return
+      }
       try {
         process.kill(-child.pid!, "SIGTERM")
       } catch {}

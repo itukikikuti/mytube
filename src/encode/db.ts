@@ -3,7 +3,9 @@ import path from "node:path"
 import Database from "better-sqlite3"
 import { z } from "zod"
 import { encodePaths } from "./config.js"
+import type { Trial } from "./pipeline.js"
 import type { MediaInfo } from "./probe.js"
+import type { Prepared } from "./repair.js"
 import { defaultEncodeSettings, encodeSettingsSchema, type EncodeSettings } from "./settings.js"
 
 // エンコードの状態は既存の db.sqlite とは別のファイルに持つ (既存テーブルには触れない)
@@ -47,32 +49,38 @@ export function encodeDb(): Database.Database {
       value TEXT NOT NULL
     );
   `)
+  // 2026-12: NAS の動画とデスクトップ PC のワーカーに対応 (準備 → エンコードの2段階、どのワーカーが持っているか)
+  const columns = new Set((db.prepare("PRAGMA table_info(encode_jobs)").all() as { name: string }[]).map((c) => c.name))
+  const add = (name: string, def: string) => {
+    if (!columns.has(name)) db!.exec(`ALTER TABLE encode_jobs ADD COLUMN ${name} ${def}`)
+  }
+  add("phase", "TEXT NOT NULL DEFAULT 'prepare'")
+  add("prepared", "TEXT")
+  add("worker", "TEXT")
+  add("lease_at", "INTEGER")
   return db
 }
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "canceled"
-
-export type Metrics = {
-  vmaf?: { mean: number; harmonic: number; min: number; p1: number; p5: number }
-  xpsnr?: { y: number; u: number; v: number; min: number }
-}
+export type JobPhase = "prepare" | "encode"
 
 export type JobResult = {
-  decision: "encoded" | "original"
+  // encoded = AV1 にエンコード / repaired = 直しただけ (詰め直し・時刻の作り直し) / original = 元のまま (出力なし)
+  decision: "encoded" | "repaired" | "original"
   reason: string
-  method: string
+  repairs: Prepared["repairs"]
+  mustEncode: string | null
   sourceSize: number
-  encodedSize?: number
-  // encoded フォルダからの相対パス (採用しなかった結果も見比べ用に残す)
+  // 出力の大きさ (repaired・encoded)
+  outputSize?: number
+  // 出力のパス (upload/… または videos/… の形。見比べ・配信用)
   outputFile?: string
-  metrics?: Metrics
-  worstScenes?: { time: number; vmaf: number }[]
-  crf?: { min: number; max: number; mean: number; scenes: number }
+  crf?: number
+  estimate?: number
+  trials?: Trial[]
   frames?: { source: number; encoded: number }
-  durations?: { source: number; encoded: number; audioSource?: number; audioEncoded?: number }
-  sourceErrors?: number
-  originalPlayable?: boolean
-  originalNote?: string
+  durations?: { source: number; encoded: number }
+  worker?: string
   timings?: Record<string, number>
 }
 
@@ -80,16 +88,20 @@ export type Job = {
   id: number
   file: string
   status: JobStatus
+  phase: JobPhase
   stage: string
   progress: number
   cancelRequested: boolean
   restart: boolean
   attempts: number
   settings: EncodeSettings | null
+  prepared: Prepared | null
   result: JobResult | null
   error: string | null
   log: string
   elapsedMs: number
+  worker: string | null
+  leaseAt: number | null
   createdAt: number
   startedAt: number | null
   finishedAt: number | null
@@ -99,20 +111,30 @@ const jobRowSchema = z.object({
   id: z.number(),
   file: z.string(),
   status: z.enum(["queued", "running", "done", "failed", "canceled"]),
+  phase: z.enum(["prepare", "encode"]),
   stage: z.string(),
   progress: z.number(),
   cancel_requested: z.number(),
   restart: z.number(),
   attempts: z.number(),
   settings: z.string().nullable(),
+  prepared: z.string().nullable(),
   result: z.string().nullable(),
   error: z.string().nullable(),
   log: z.string(),
   elapsed_ms: z.number(),
+  worker: z.string().nullable(),
+  lease_at: z.number().nullable(),
   created_at: z.number(),
   started_at: z.number().nullable(),
   finished_at: z.number().nullable(),
 })
+
+function parseSettings(text: string | null): EncodeSettings | null {
+  if (!text) return null
+  const parsed = encodeSettingsSchema.safeParse(JSON.parse(text))
+  return parsed.success ? parsed.data : defaultEncodeSettings
+}
 
 function toJob(row: unknown): Job {
   const r = jobRowSchema.parse(row)
@@ -120,16 +142,20 @@ function toJob(row: unknown): Job {
     id: r.id,
     file: r.file,
     status: r.status,
+    phase: r.phase,
     stage: r.stage,
     progress: r.progress,
     cancelRequested: r.cancel_requested === 1,
     restart: r.restart === 1,
     attempts: r.attempts,
-    settings: r.settings ? encodeSettingsSchema.parse(JSON.parse(r.settings)) : null,
+    settings: parseSettings(r.settings),
+    prepared: r.prepared ? (JSON.parse(r.prepared) as Prepared) : null,
     result: r.result ? (JSON.parse(r.result) as JobResult) : null,
     error: r.error,
     log: r.log,
     elapsedMs: r.elapsed_ms,
+    worker: r.worker,
+    leaseAt: r.lease_at,
     createdAt: r.created_at,
     startedAt: r.started_at,
     finishedAt: r.finished_at,
@@ -141,22 +167,36 @@ export function getJob(id: number): Job | null {
   return row ? toJob(row) : null
 }
 
-// 一覧用 (ログは重いので含めない)
+// 一覧用 (ログ・準備の情報は重いので含めない)
 export function listJobs(): Job[] {
-  return encodeDb().prepare("SELECT *, '' AS log FROM encode_jobs").all().map(toJob)
+  return encodeDb().prepare("SELECT *, '' AS log, NULL AS prepared FROM encode_jobs").all().map(toJob)
 }
+
+const RESET_FIELDS = `
+  status = 'queued', phase = 'prepare', stage = '', progress = 0, cancel_requested = 0, restart = 1,
+  prepared = NULL, result = NULL, error = NULL, log = '', elapsed_ms = 0, worker = NULL, lease_at = NULL,
+  created_at = excluded.created_at, started_at = NULL, finished_at = NULL
+`
 
 // エンコード待ちに入れる。既に待ち・実行中なら何もしない。終わったもの (完了・失敗・キャンセル) はやり直す
 export function enqueueJob(file: string): void {
-  const now = Date.now()
   encodeDb().prepare(`
     INSERT INTO encode_jobs (file, status, created_at) VALUES (?, 'queued', ?)
-    ON CONFLICT(file) DO UPDATE SET
-      status = 'queued', stage = '', progress = 0, cancel_requested = 0, restart = 1,
-      result = NULL, error = NULL, log = '', elapsed_ms = 0, created_at = excluded.created_at,
-      started_at = NULL, finished_at = NULL
+    ON CONFLICT(file) DO UPDATE SET ${RESET_FIELDS}
     WHERE status IN ('done', 'failed', 'canceled')
-  `).run(file, now)
+  `).run(file, Date.now())
+}
+
+// まだジョブの無いファイルだけ待ちに入れる (まとめて追加。並びは渡した順)
+export function enqueueNewJobs(files: string[]): number {
+  const d = encodeDb()
+  const insert = d.prepare("INSERT INTO encode_jobs (file, status, created_at) VALUES (?, 'queued', ?) ON CONFLICT(file) DO NOTHING")
+  return d.transaction(() => {
+    let added = 0
+    const now = Date.now()
+    for (const file of files) added += insert.run(file, now).changes
+    return added
+  })()
 }
 
 // 待ちならすぐキャンセル、実行中ならワーカーに中断を頼む
@@ -166,6 +206,11 @@ export function requestCancel(id: number): void {
   d.prepare("UPDATE encode_jobs SET cancel_requested = 1 WHERE id = ? AND status = 'running'").run(id)
 }
 
+// 待ちのものを全部キャンセル
+export function cancelAllQueued(): number {
+  return encodeDb().prepare("UPDATE encode_jobs SET status = 'canceled', stage = 'キャンセル', finished_at = ? WHERE status = 'queued'").run(Date.now()).changes
+}
+
 export function retryJob(id: number): void {
   const job = getJob(id)
   if (job) enqueueJob(job.file)
@@ -173,34 +218,67 @@ export function retryJob(id: number): void {
 
 // ===== ワーカー用 =====
 
-// 前回ワーカーが止まったときに実行中だったものを待ちに戻す (作業フォルダは残して続きから再開する)
-export function requeueInterruptedJobs(): number {
-  return encodeDb().prepare("UPDATE encode_jobs SET status = 'queued', stage = '再開待ち' WHERE status = 'running'").run().changes
+// ワーカーが止まったときに実行中だったものを待ちに戻す (準備は最初から、エンコードは準備の結果を使ってやり直す)
+export function requeueJobsOf(worker: string): number {
+  return encodeDb().prepare(`
+    UPDATE encode_jobs SET status = 'queued', stage = '再開待ち', worker = NULL, lease_at = NULL,
+      restart = CASE WHEN phase = 'prepare' THEN 1 ELSE restart END
+    WHERE status = 'running' AND worker = ?
+  `).run(worker).changes
 }
 
-export function claimNextJob(settings: EncodeSettings): Job | null {
+// 外のワーカー (PC) が長く連絡してこない実行中のジョブを待ちに戻す (休止・電源断など)
+export function requeueStaleJobs(olderThanMs: number): number {
+  return encodeDb().prepare(`
+    UPDATE encode_jobs SET status = 'queued', stage = '再開待ち (ワーカーから連絡なし)', worker = NULL, lease_at = NULL
+    WHERE status = 'running' AND phase = 'encode' AND worker IS NOT NULL AND worker != 'server' AND lease_at < ?
+  `).run(Date.now() - olderThanMs).changes
+}
+
+export function claimNextJob(phase: JobPhase, worker: string, settings: EncodeSettings): Job | null {
   const d = encodeDb()
   return d.transaction(() => {
-    const row = d.prepare("SELECT * FROM encode_jobs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1").get()
+    const row = d.prepare("SELECT * FROM encode_jobs WHERE status = 'queued' AND phase = ? ORDER BY created_at, id LIMIT 1").get(phase)
     if (!row) return null
     const job = toJob(row)
-    // 最初から始めるときは今の設定を記録する。再開のときは前回の設定のまま続ける
+    // 最初から始めるときは今の設定を記録する。準備のあとのエンコードは記録した設定のまま
     const jobSettings = job.restart || !job.settings ? settings : job.settings
     d.prepare(`
-      UPDATE encode_jobs SET status = 'running', cancel_requested = 0, settings = ?,
+      UPDATE encode_jobs SET status = 'running', cancel_requested = 0, settings = ?, worker = ?, lease_at = ?,
         attempts = attempts + ?, started_at = COALESCE(started_at, ?)
       WHERE id = ?
-    `).run(JSON.stringify(jobSettings), job.restart ? 1 : 0, Date.now(), job.id)
+    `).run(JSON.stringify(jobSettings), worker, Date.now(), job.restart ? 1 : 0, Date.now(), job.id)
     return getJob(job.id)
   })()
+}
+
+export function countQueued(phase?: JobPhase): number {
+  const row = phase
+    ? encodeDb().prepare("SELECT COUNT(*) AS n FROM encode_jobs WHERE status = 'queued' AND phase = ?").get(phase)
+    : encodeDb().prepare("SELECT COUNT(*) AS n FROM encode_jobs WHERE status = 'queued'").get()
+  return (row as { n: number }).n
+}
+
+export function countRunning(phase: JobPhase): number {
+  return (encodeDb().prepare("SELECT COUNT(*) AS n FROM encode_jobs WHERE status = 'running' AND phase = ?").get(phase) as { n: number }).n
 }
 
 export function markRestartHandled(id: number): void {
   encodeDb().prepare("UPDATE encode_jobs SET restart = 0 WHERE id = ?").run(id)
 }
 
-export function updateProgress(id: number, stage: string, progress: number, elapsedMs: number): void {
-  encodeDb().prepare("UPDATE encode_jobs SET stage = ?, progress = ?, elapsed_ms = ? WHERE id = ?").run(stage, progress, elapsedMs, id)
+// 準備が終わったら、エンコード待ちに戻す (並びは最初に入れた順のまま)
+export function finishPrepare(id: number, prepared: Prepared, elapsedMs: number): void {
+  encodeDb().prepare(`
+    UPDATE encode_jobs SET status = 'queued', phase = 'encode', stage = 'エンコード待ち', progress = 0, prepared = ?, worker = NULL, lease_at = NULL, elapsed_ms = ?
+    WHERE id = ? AND status = 'running'
+  `).run(JSON.stringify(prepared), elapsedMs, id)
+}
+
+// 進捗を書く。ワーカーがまだこのジョブを持っていれば true
+export function updateProgress(id: number, worker: string, stage: string, progress: number, elapsedMs: number): boolean {
+  return encodeDb().prepare("UPDATE encode_jobs SET stage = ?, progress = ?, elapsed_ms = ?, lease_at = ? WHERE id = ? AND status = 'running' AND worker = ?")
+    .run(stage, progress, elapsedMs, Date.now(), id, worker).changes > 0
 }
 
 const LOG_LIMIT = 300_000
@@ -216,7 +294,7 @@ export function isCancelRequested(id: number): boolean {
 
 export function finishJob(id: number, status: "done" | "failed" | "canceled", fields: { result?: JobResult; error?: string; elapsedMs: number }): void {
   encodeDb().prepare(`
-    UPDATE encode_jobs SET status = ?, stage = ?, progress = ?, result = ?, error = ?, elapsed_ms = ?, finished_at = ?, cancel_requested = 0
+    UPDATE encode_jobs SET status = ?, stage = ?, progress = ?, result = ?, error = ?, elapsed_ms = ?, finished_at = ?, cancel_requested = 0, lease_at = NULL
     WHERE id = ?
   `).run(
     status,
@@ -230,7 +308,7 @@ export function finishJob(id: number, status: "done" | "failed" | "canceled", fi
   )
 }
 
-// ===== 解析結果 (ffprobe) のキャッシュ =====
+// ===== 解析結果 (ffprobe) のキャッシュ (upload の一覧用) =====
 
 export type ProbeRow = { file: string; size: number; mtime: number; info: MediaInfo | null; error: string | null }
 
@@ -250,40 +328,49 @@ export function saveProbe(row: ProbeRow): void {
 
 export function loadSettings(): EncodeSettings {
   const row = encodeDb().prepare("SELECT value FROM encode_settings WHERE key = 'settings'").get() as { value: string } | undefined
-  if (!row) return defaultEncodeSettings
-  const parsed = encodeSettingsSchema.safeParse(JSON.parse(row.value))
-  return parsed.success ? parsed.data : defaultEncodeSettings
+  return row ? parseSettings(row.value)! : defaultEncodeSettings
 }
 
 export function saveSettings(settings: EncodeSettings): void {
+  setValue("settings", JSON.stringify(settings))
+}
+
+function setValue(key: string, value: string) {
   encodeDb().prepare(`
-    INSERT INTO encode_settings (key, value) VALUES ('settings', ?)
+    INSERT INTO encode_settings (key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `).run(JSON.stringify(settings))
+  `).run(key, value)
 }
 
-// まだジョブの無いファイルだけ待ちに入れる (「全部エンコード」用)
-export function enqueueNewJobs(files: string[]): number {
-  const d = encodeDb()
-  const insert = d.prepare("INSERT INTO encode_jobs (file, status, created_at) VALUES (?, 'queued', ?) ON CONFLICT(file) DO NOTHING")
-  return d.transaction(() => {
-    let added = 0
-    const now = Date.now()
-    for (const file of files) added += insert.run(file, now).changes
-    return added
-  })()
+function getValue(key: string): string | null {
+  const row = encodeDb().prepare("SELECT value FROM encode_settings WHERE key = ?").get(key) as { value: string } | undefined
+  return row?.value ?? null
 }
 
-// ===== ワーカーの生存確認 =====
+// ===== ワーカーの生存確認 (server / pc など。state は画面に出す一言) =====
 
-export function writeHeartbeat(): void {
-  encodeDb().prepare(`
-    INSERT INTO encode_settings (key, value) VALUES ('worker_heartbeat', ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `).run(String(Date.now()))
+export type WorkerBeat = { name: string; at: number; state: string }
+
+export function writeHeartbeat(name: string, state: string): void {
+  setValue(`worker_heartbeat:${name}`, JSON.stringify({ at: Date.now(), state }))
 }
 
-export function readHeartbeat(): number | null {
-  const row = encodeDb().prepare("SELECT value FROM encode_settings WHERE key = 'worker_heartbeat'").get() as { value: string } | undefined
-  return row ? Number(row.value) : null
+export function readHeartbeats(): WorkerBeat[] {
+  const rows = encodeDb().prepare("SELECT key, value FROM encode_settings WHERE key LIKE 'worker_heartbeat:%'").all() as { key: string; value: string }[]
+  return rows.map((r) => {
+    try {
+      const v = JSON.parse(r.value) as { at: number; state: string }
+      return { name: r.key.slice("worker_heartbeat:".length), at: v.at, state: v.state }
+    } catch {
+      return { name: r.key.slice("worker_heartbeat:".length), at: 0, state: "" }
+    }
+  })
+}
+
+export function getMarker(key: string): number {
+  return Number(getValue(key)) || 0
+}
+
+export function setMarker(key: string, value: number): void {
+  setValue(key, String(value))
 }

@@ -1,0 +1,178 @@
+// エンコード元の場所: ジョブのファイルは「upload/<相対パス>」か「videos/<ファイル名>」の形で持つ
+// - upload: ~/mytube2/upload (サブフォルダも見る)。結果は encoded/<相対パス>.mp4
+// - videos: NAS の Videos の直下 (MyTube の一覧と同じ)。結果は Videos/encoded/<ファイル名>.mp4
+// どちらも元の動画は消さない・動かさない
+import fs from "node:fs"
+import path from "node:path"
+import { VIDEO_EXTS, VIDEOS_OUTPUT_DIR_NAME, WORK_DIR_NAME, encodePaths } from "./config.js"
+
+export type Root = "upload" | "videos"
+
+export type SourceFile = { name: string; size: number; mtime: number }
+
+// 相対パスを dir の中に限定して解決する (.. などで外に出るものは null)
+export function resolveInside(dir: string, rel: string): string | null {
+  if (!rel || rel.includes("\0")) return null
+  const full = path.resolve(dir, rel)
+  return full.startsWith(dir + path.sep) ? full : null
+}
+
+export function splitJobFile(file: string): { root: Root; rel: string } | null {
+  const m = /^(upload|videos)\/(.+)$/.exec(file)
+  return m ? { root: m[1] as Root, rel: m[2] } : null
+}
+
+// ジョブのファイル → 元動画の実際のパス
+export function sourcePath(file: string): string | null {
+  const s = splitJobFile(file)
+  if (!s) return null
+  if (s.root === "upload") return resolveInside(encodePaths.uploadDir, s.rel)
+  // NAS は直下のファイルだけ (encoded の中の結果などは元にしない)
+  if (s.rel.includes("/")) return null
+  return resolveInside(encodePaths.videosDir, s.rel)
+}
+
+// ジョブのファイル → 結果の置き場所 (表示・配信用の「upload/… / videos/…」の形と、実際のパス)
+export function outputFor(file: string): { file: string; path: string } | null {
+  const s = splitJobFile(file)
+  if (!s) return null
+  const parsed = path.posix.parse(s.rel)
+  const name = path.posix.join(parsed.dir, `${parsed.name}.mp4`)
+  if (s.root === "upload") {
+    const full = resolveInside(encodePaths.outputDir, name)
+    return full ? { file: `encoded/${name}`, path: full } : null
+  }
+  const rel = path.posix.join(VIDEOS_OUTPUT_DIR_NAME, name)
+  const full = resolveInside(encodePaths.videosDir, rel)
+  return full ? { file: `videos/${rel}`, path: full } : null
+}
+
+// 配信用: 「upload/… / encoded/… / videos/…」→ 実際のパス
+export function mediaPath(file: string): string | null {
+  const m = /^(upload|encoded|videos)\/(.+)$/.exec(file)
+  if (!m) return null
+  const dir = m[1] === "upload" ? encodePaths.uploadDir : m[1] === "encoded" ? encodePaths.outputDir : encodePaths.videosDir
+  return resolveInside(dir, m[2])
+}
+
+export function workDirFor(jobId: number): string {
+  return path.join(encodePaths.outputDir, WORK_DIR_NAME, `job-${jobId}`)
+}
+
+// upload フォルダ内の動画を (サブフォルダも含めて) 列挙する。name は upload からの相対パス
+export function listUploadFiles(): SourceFile[] {
+  const dir = encodePaths.uploadDir
+  const result: SourceFile[] = []
+  const walk = (rel: string) => {
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(path.join(dir, rel), { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        walk(childRel)
+      } else if (entry.isFile() && VIDEO_EXTS.has(path.extname(entry.name).toLowerCase())) {
+        try {
+          const stat = fs.statSync(path.join(dir, childRel))
+          result.push({ name: childRel, size: stat.size, mtime: Math.floor(stat.mtimeMs) })
+        } catch {}
+      }
+    }
+  }
+  walk("")
+  return result.sort((a, b) => a.name.localeCompare(b.name, "ja"))
+}
+
+// NAS の Videos の直下の動画の名前 (CIFS の一覧は重いので 60秒だけ覚えておく)
+let videosCache: { at: number; names: Set<string> } | null = null
+
+export function listVideoNames(): Set<string> {
+  if (videosCache && Date.now() - videosCache.at < 60_000) return videosCache.names
+  const names = new Set<string>()
+  try {
+    for (const entry of fs.readdirSync(encodePaths.videosDir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || entry.isDirectory()) continue
+      if (VIDEO_EXTS.has(path.extname(entry.name).toLowerCase())) names.add(entry.name)
+    }
+  } catch {}
+  videosCache = { at: Date.now(), names }
+  return names
+}
+
+// ===== NAS の動画の分類 (2026-11-30 の調査の一覧 TSV) =====
+export type NasClass = {
+  name: string
+  cat: string
+  size: number
+  duration: number
+  vcodec: string
+  width: number
+  height: number
+  fps: number
+  videoKbps: number
+  // A の理由 (映像mpeg4 / コンテナmkv など) と時刻の壊れ方
+  web: string
+  ts: string
+  order: number
+}
+
+let classesCache: { mtime: number; map: Map<string, NasClass> } | null = null
+
+export function loadNasClasses(): Map<string, NasClass> {
+  let mtime = 0
+  try {
+    mtime = fs.statSync(encodePaths.classesFile).mtimeMs
+  } catch {
+    return new Map()
+  }
+  if (classesCache && classesCache.mtime === mtime) return classesCache.map
+  const map = new Map<string, NasClass>()
+  const lines = fs.readFileSync(encodePaths.classesFile, "utf8").split("\n")
+  const header = lines[0].split("\t")
+  const col = (name: string) => header.indexOf(name)
+  const c = { cat: col("cat"), file: col("file"), size: col("size"), dur: col("dur"), vcodec: col("vcodec"), w: col("w"), h: col("h"), fps: col("fps"), vk: col("vk"), web: col("web"), ts: col("ts") }
+  lines.slice(1).forEach((line, i) => {
+    const f = line.split("\t")
+    if (f.length < header.length || !f[c.file]) return
+    map.set(f[c.file], {
+      name: f[c.file], cat: f[c.cat].replace(/^D_av1$/, "D"), size: Number(f[c.size]) || 0, duration: Number(f[c.dur]) || 0,
+      vcodec: f[c.vcodec], width: Number(f[c.w]) || 0, height: Number(f[c.h]) || 0, fps: Number(f[c.fps]) || 0, videoKbps: Number(f[c.vk]) || 0,
+      web: f[c.web] ?? "", ts: f[c.ts] ?? "", order: i,
+    })
+  })
+  classesCache = { mtime, map }
+  return map
+}
+
+// ===== 結果を置く =====
+
+async function moveFile(from: string, to: string) {
+  fs.mkdirSync(path.dirname(to), { recursive: true })
+  try {
+    fs.renameSync(from, to)
+  } catch (err) {
+    // 別のディスク (NAS) へは名前の変更で移せないので、途中のファイル名でコピーしてから入れ替える
+    if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err
+    const partial = `${to}.partial`
+    await fs.promises.copyFile(from, partial)
+    fs.renameSync(partial, to)
+    fs.rmSync(from, { force: true })
+  }
+}
+
+// 結果 (output) を置き場所に移す。output が無ければ (元のまま) 前回の結果を消すだけ
+export async function placeOutput(jobFile: string, output: string | null): Promise<{ file: string; size: number } | null> {
+  const dest = outputFor(jobFile)
+  const src = sourcePath(jobFile)
+  if (!dest || !src) throw new Error(`出力先が決められません: ${jobFile}`)
+  // 念のため: 元動画を上書きしない
+  if (path.resolve(dest.path) === path.resolve(src)) throw new Error(`出力先が元動画と同じです: ${dest.path}`)
+  fs.rmSync(dest.path, { force: true })
+  if (!output) return null
+  await moveFile(output, dest.path)
+  return { file: dest.file, size: fs.statSync(dest.path).size }
+}

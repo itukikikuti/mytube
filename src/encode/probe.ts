@@ -14,6 +14,8 @@ const streamSchema = z.object({
   duration: z.string().optional(),
   start_time: z.string().optional(),
   channels: z.number().optional(),
+  bit_rate: z.string().optional(),
+  tags: z.record(z.string(), z.string()).optional(),
   color_primaries: z.string().optional(),
   color_transfer: z.string().optional(),
   color_space: z.string().optional(),
@@ -34,6 +36,16 @@ const probeSchema = z.object({
 
 export type ProbeStream = z.infer<typeof streamSchema>
 
+export type AudioTrack = {
+  index: number
+  codec: string
+  channels: number
+  // bps。分からなければ 0
+  bitRate: number
+  duration: number
+  startTime: number
+}
+
 // 画面表示やエンコードに使う動画情報
 export type MediaInfo = {
   formatName: string
@@ -41,6 +53,7 @@ export type MediaInfo = {
   startTime: number
   bitRate: number
   video: {
+    index: number
     codec: string
     width: number
     height: number
@@ -51,6 +64,8 @@ export type MediaInfo = {
     rate: string
     avgRate: string
     frames: number
+    // bps。分からなければ 0
+    bitRate: number
     startTime: number
     rotation: number
     colorPrimaries?: string
@@ -58,12 +73,16 @@ export type MediaInfo = {
     colorSpace?: string
     colorRange?: string
   } | null
-  audio: {
-    codec: string
-    channels: number
-    duration: number
-    startTime: number
-  } | null
+  // 最初の音声 (表示用)
+  audio: AudioTrack | null
+  // すべての音声トラック
+  audios: AudioTrack[]
+}
+
+// ストリームのビットレート (MKV は mkvmerge が付ける BPS タグから)
+function streamBitRate(s: ProbeStream): number {
+  const tagged = s.tags ? Number(s.tags.BPS ?? s.tags["BPS-eng"] ?? Object.entries(s.tags).find(([k]) => k.startsWith("BPS"))?.[1]) : 0
+  return Number(s.bit_rate) || tagged || 0
 }
 
 function parseRate(rate?: string): number {
@@ -78,15 +97,24 @@ export async function probeMedia(file: string, options: RunOptions = {}): Promis
   const duration = Number(data.format.duration) || 0
   const formatStart = Number(data.format.start_time) || 0
   const v = data.streams.find((s) => s.codec_type === "video" && !s.disposition?.attached_pic)
-  const a = data.streams.find((s) => s.codec_type === "audio")
+  const audios: AudioTrack[] = data.streams.filter((s) => s.codec_type === "audio").map((s) => ({
+    index: s.index,
+    codec: s.codec_name ?? "?",
+    channels: s.channels ?? 0,
+    bitRate: streamBitRate(s),
+    duration: Number(s.duration) || duration,
+    startTime: Number(s.start_time) || 0,
+  }))
+  const formatBitRate = Number(data.format.bit_rate) || 0
   const fps = parseRate(v?.r_frame_rate)
   const avgFps = parseRate(v?.avg_frame_rate) || fps
   return {
     formatName: data.format.format_name ?? "",
     duration,
     startTime: formatStart,
-    bitRate: Number(data.format.bit_rate) || 0,
+    bitRate: formatBitRate,
     video: v ? {
+      index: v.index,
       codec: v.codec_name ?? "?",
       width: v.width ?? 0,
       height: v.height ?? 0,
@@ -96,6 +124,8 @@ export async function probeMedia(file: string, options: RunOptions = {}): Promis
       rate: v.r_frame_rate ?? "",
       avgRate: v.avg_frame_rate ?? "",
       frames: Number(v.nb_frames) || Math.round((Number(v.duration) || duration) * avgFps),
+      // 映像のビットレートが無ければ、全体から音声を引いて見積もる
+      bitRate: streamBitRate(v) || Math.max(0, formatBitRate - audios.reduce((sum, t) => sum + t.bitRate, 0)),
       startTime: Number(v.start_time) || 0,
       rotation: Math.round(v.side_data_list?.find((d) => typeof d.rotation === "number")?.rotation ?? 0),
       colorPrimaries: v.color_primaries,
@@ -103,33 +133,9 @@ export async function probeMedia(file: string, options: RunOptions = {}): Promis
       colorSpace: v.color_space,
       colorRange: v.color_range,
     } : null,
-    audio: a ? {
-      codec: a.codec_name ?? "?",
-      channels: a.channels ?? 0,
-      duration: Number(a.duration) || duration,
-      startTime: Number(a.start_time) || 0,
-    } : null,
+    audio: audios[0] ?? null,
+    audios,
   }
-}
-
-// 指定ストリームのパケット数を数える (デコードしないので速い)
-export async function countPackets(file: string, stream: "v:0" | "a:0", options: RunOptions = {}): Promise<number> {
-  const { stdout } = await runChecked("ffprobe", ["-v", "error", "-select_streams", stream, "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", file], options)
-  return Number(stdout.trim().split(/\s+/)[0]) || 0
-}
-
-// ストリームの実際の長さ (最後のパケットの終わりの時刻 - 最初の時刻)
-export async function streamDuration(file: string, stream: "v:0" | "a:0", options: RunOptions = {}): Promise<number> {
-  const { stdout } = await runChecked("ffprobe", ["-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", file], options)
-  let first = Infinity
-  let last = -Infinity
-  for (const line of stdout.split("\n")) {
-    const [pts, dur] = line.split(",").map(Number)
-    if (!Number.isFinite(pts)) continue
-    first = Math.min(first, pts)
-    last = Math.max(last, pts + (Number.isFinite(dur) ? dur : 0))
-  }
-  return Number.isFinite(first) ? last - first : 0
 }
 
 // パケットを1回だけ読んで、最初の映像・音声ストリームのパケット数と実際の長さをまとめて出す
@@ -179,20 +185,6 @@ export async function decodeErrors(file: string, options: RunOptions = {}, strea
   return errors
 }
 
-// ブラウザ (Android Chrome) でそのまま再生できそうな形式か
-const WEB_CONTAINERS = ["mp4", "webm"]
-const WEB_VIDEO_CODECS = new Set(["h264", "av1", "vp9", "vp8", "hevc"])
-const WEB_AUDIO_CODECS = new Set(["aac", "mp3", "opus", "vorbis", "flac"])
-
-export function webPlayableReason(name: string, info: MediaInfo): string | null {
-  const ext = name.toLowerCase().split(".").pop() ?? ""
-  if (!["mp4", "m4v", "webm"].includes(ext) || !WEB_CONTAINERS.some((c) => info.formatName.includes(c))) return `コンテナ (${ext}) がブラウザ非対応`
-  if (!info.video) return "映像が無い"
-  if (!WEB_VIDEO_CODECS.has(info.video.codec)) return `映像コーデック ${info.video.codec} がブラウザ非対応`
-  if (info.audio && !WEB_AUDIO_CODECS.has(info.audio.codec)) return `音声コーデック ${info.audio.codec} がブラウザ非対応`
-  return null
-}
-
 // 出力のフレームレート (この一定間隔で時刻を作り直す)。
 // r_frame_rate が平均と合っていればそれを、合わなければ (可変フレームレート・時刻が壊れている) 平均に近い一般的な値を使う
 const COMMON_RATES = ["24000/1001", "24", "25", "30000/1001", "30", "48", "50", "60000/1001", "60", "120"]
@@ -214,7 +206,7 @@ export function rateValue(rate: string): number {
 // 映像のパケットの時刻が壊れていないかを調べる (デコードしないので速い)。壊れていれば理由を返す
 // - B フレームがあるのに全パケットで表示時刻 = 復号時刻 (MP4 の ctts が無い): 表示の順番が狂う
 // - 表示時刻が無い・重複している・(B フレームが無いのに) 逆行している・復号時刻より前
-export async function timestampProblem(file: string, options: RunOptions = {}): Promise<string | null> {
+export async function timestampProblem(file: string, options: RunOptions = {}, stream = "v:0"): Promise<string | null> {
   let hasBFrames = 0
   const pts: number[] = []
   let missing = 0
@@ -243,7 +235,7 @@ export async function timestampProblem(file: string, options: RunOptions = {}): 
     pts.push(p)
   }
   // 長い動画は出力をまとめて受け取ると上限で切れるので1行ずつ処理する
-  await runChecked("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts:stream=has_b_frames", "-of", "csv=p=0", file], { ...options, onStdout: onLine })
+  await runChecked("ffprobe", ["-v", "error", "-select_streams", stream, "-show_entries", "packet=pts,dts:stream=has_b_frames", "-of", "csv=p=0", file], { ...options, onStdout: onLine })
   if (!pts.length) return null
   const problems: string[] = []
   if (missing) problems.push(`表示時刻の無いパケット ${missing} 個`)
@@ -255,4 +247,22 @@ export async function timestampProblem(file: string, options: RunOptions = {}): 
   if (hasBFrames === 0 && backwards) problems.push(`表示時刻の逆行 ${backwards} 個`)
   if (beforeDts) problems.push(`表示時刻が復号時刻より前 ${beforeDts} 個`)
   return problems.length ? problems.join("、") : null
+}
+
+// 映像のパケットの時刻 (秒) と大きさを、復号の順番 (ファイル内の順番) で読む。時刻を作り直すときの元の時刻の流れに使う
+export type VideoPacket = { dts: number; pts: number; size: number }
+
+export async function videoPackets(file: string, stream: string, options: RunOptions = {}): Promise<VideoPacket[]> {
+  const packets: VideoPacket[] = []
+  await runChecked("ffprobe", ["-v", "error", "-select_streams", stream, "-show_entries", "packet=dts_time,pts_time,size", "-of", "csv=p=0", file], {
+    ...options,
+    onStdout: (line) => {
+      const [p, d, size] = line.trim().split(",")
+      if (size === undefined) return
+      const pts = Number(p)
+      const dts = Number(d)
+      packets.push({ pts, dts: Number.isFinite(dts) ? dts : pts, size: Number(size) || 0 })
+    },
+  })
+  return packets
 }
