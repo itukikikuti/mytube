@@ -113,9 +113,13 @@ async function prepareJob(job: Job) {
     if (!src || !local || !fs.existsSync(src)) throw new Error(`元動画がありません: ${job.file}`)
     // NAS の元は1回だけローカルにコピーし、以後の処理はすべてコピーで行う (NAS はハードディスクで遅いので何度も読まない)
     if (local !== src && !fs.existsSync(local)) {
+      // 速さを測るときだけ、次の1本は上限なしでコピーする (encode_settings の copy_unlimited_once。使ったら消す)
+      const unlimited = getMarker("copy_unlimited_once") > 0
+      if (unlimited) setMarker("copy_unlimited_once", 0)
       const t = Date.now()
-      const size = await copyToLocal(src, local, ctx.signal, (copied, total) => ctx.progress(`NAS からコピー中 ${Math.floor((copied / total) * 100)}%`, 0))
-      ctx.log(`NAS からコピーした (${size} バイト、${Math.round((Date.now() - t) / 1000)} 秒)`)
+      const size = await copyToLocal(src, local, ctx.signal, (copied, total) => ctx.progress(`NAS からコピー中 ${Math.floor((copied / total) * 100)}%`, 0), unlimited ? 0 : undefined)
+      const seconds = (Date.now() - t) / 1000
+      ctx.log(`NAS からコピーした (${size} バイト、${Math.round(seconds)} 秒、${(size / 1024 / 1024 / seconds).toFixed(1)}MB/秒${unlimited ? "、上限なし" : ""})`)
     }
     ctx.progress("元動画を調べて直す", 0)
     const prepared = await prepareSource(local, splitJobFile(job.file)!.rel, work, job.settings!.audioMaxKbps, job.settings!.maxShortSide, ctx)

@@ -173,10 +173,11 @@ export function localSourceFor(jobFile: string, jobId: number): string | null {
 
 // NAS からのコピーの速さの上限 (MB/秒)。NAS はハードディスクで遅く (全部で 10MB/秒ほど)、
 // 全力でコピーすると MyTube の再生や一覧の読み込みが止まるので、余裕を残す
-const COPY_MBPS = Number(process.env.ENCODE_COPY_MBPS) || 5
+export const COPY_MBPS = Number(process.env.ENCODE_COPY_MBPS) || 5
 
 // NAS の元をローカルにコピーする (途中のファイル名で書いてから入れ替える。中断・キャンセル可)
-export async function copyToLocal(src: string, dest: string, signal: AbortSignal, onProgress: (copied: number, total: number) => void): Promise<number> {
+// mbps = 0 なら上限なし (速さを測るとき)
+export async function copyToLocal(src: string, dest: string, signal: AbortSignal, onProgress: (copied: number, total: number) => void, mbps = COPY_MBPS): Promise<number> {
   const total = fs.statSync(src).size
   const partial = `${dest}.partial`
   fs.mkdirSync(path.dirname(dest), { recursive: true })
@@ -194,7 +195,7 @@ export async function copyToLocal(src: string, dest: string, signal: AbortSignal
       copied += bytesRead
       onProgress(copied, total)
       // 速さが上限を超えたら、その分だけ待つ
-      const ahead = (copied / (COPY_MBPS * 1024 * 1024)) * 1000 - (Date.now() - start)
+      const ahead = mbps > 0 ? (copied / (mbps * 1024 * 1024)) * 1000 - (Date.now() - start) : 0
       if (ahead > 0) await new Promise((resolve) => setTimeout(resolve, ahead))
     }
   } catch (err) {
