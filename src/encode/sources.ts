@@ -4,7 +4,7 @@
 // どちらも元の動画は消さない・動かさない
 import fs from "node:fs"
 import path from "node:path"
-import { pipeline } from "node:stream/promises"
+import { CanceledError } from "./process.js"
 import { VIDEO_EXTS, VIDEOS_OUTPUT_DIR_NAME, WORK_DIR_NAME, encodePaths } from "./config.js"
 
 export type Root = "upload" | "videos"
@@ -182,23 +182,29 @@ export async function copyToLocal(src: string, dest: string, signal: AbortSignal
   fs.mkdirSync(path.dirname(dest), { recursive: true })
   let copied = 0
   const start = Date.now()
-  const reader = fs.createReadStream(src, { highWaterMark: 1024 * 1024 })
-  reader.on("data", (chunk) => {
-    copied += chunk.length
-    onProgress(copied, total)
-    // 速さが上限を超えたら、その分だけ読むのを止める
-    const ahead = copied / (COPY_MBPS * 1024 * 1024) * 1000 - (Date.now() - start)
-    if (ahead > 0) {
-      reader.pause()
-      setTimeout(() => reader.resume(), ahead).unref()
-    }
-  })
+  const buffer = Buffer.alloc(1024 * 1024)
+  const input = await fs.promises.open(src, "r")
+  const output = await fs.promises.open(partial, "w")
   try {
-    await pipeline(reader, fs.createWriteStream(partial), { signal })
+    for (;;) {
+      if (signal.aborted) throw new CanceledError()
+      const { bytesRead } = await input.read(buffer, 0, buffer.length, copied)
+      if (!bytesRead) break
+      await output.write(buffer, 0, bytesRead)
+      copied += bytesRead
+      onProgress(copied, total)
+      // 速さが上限を超えたら、その分だけ待つ
+      const ahead = (copied / (COPY_MBPS * 1024 * 1024)) * 1000 - (Date.now() - start)
+      if (ahead > 0) await new Promise((resolve) => setTimeout(resolve, ahead))
+    }
   } catch (err) {
+    await output.close().catch(() => {})
     fs.rmSync(partial, { force: true })
     throw err
+  } finally {
+    await input.close().catch(() => {})
   }
+  await output.close()
   if (fs.statSync(partial).size !== total) {
     fs.rmSync(partial, { force: true })
     throw new Error(`コピーの大きさが違います (${fs.statSync(partial).size} / ${total})`)
