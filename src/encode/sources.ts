@@ -4,6 +4,7 @@
 // どちらも元の動画は消さない・動かさない
 import fs from "node:fs"
 import path from "node:path"
+import { pipeline } from "node:stream/promises"
 import { VIDEO_EXTS, VIDEOS_OUTPUT_DIR_NAME, WORK_DIR_NAME, encodePaths } from "./config.js"
 
 export type Root = "upload" | "videos"
@@ -87,22 +88,6 @@ export function listUploadFiles(): SourceFile[] {
   return result.sort((a, b) => a.name.localeCompare(b.name, "ja"))
 }
 
-// NAS の Videos の直下の動画の名前 (CIFS の一覧は重いので 60秒だけ覚えておく)
-let videosCache: { at: number; names: Set<string> } | null = null
-
-export function listVideoNames(): Set<string> {
-  if (videosCache && Date.now() - videosCache.at < 60_000) return videosCache.names
-  const names = new Set<string>()
-  try {
-    for (const entry of fs.readdirSync(encodePaths.videosDir, { withFileTypes: true })) {
-      if (entry.name.startsWith(".") || entry.isDirectory()) continue
-      if (VIDEO_EXTS.has(path.extname(entry.name).toLowerCase())) names.add(entry.name)
-    }
-  } catch {}
-  videosCache = { at: Date.now(), names }
-  return names
-}
-
 // ===== NAS の動画の分類 (2026-11-30 の調査の一覧 TSV) =====
 export type NasClass = {
   name: string
@@ -175,4 +160,38 @@ export async function placeOutput(jobFile: string, output: string | null): Promi
   if (!output) return null
   await moveFile(output, dest.path)
   return { file: dest.file, size: fs.statSync(dest.path).size }
+}
+
+// 処理に使う元動画のローカルのコピー (NAS の元は1回だけコピーして、以後はこれだけを読む)
+// upload はもともとサーバーのディスクにあるのでそのまま使う
+export function localSourceFor(jobFile: string, jobId: number): string | null {
+  const s = splitJobFile(jobFile)
+  if (!s) return null
+  if (s.root === "upload") return sourcePath(jobFile)
+  return path.join(workDirFor(jobId), `source${path.extname(s.rel).toLowerCase()}`)
+}
+
+// NAS の元をローカルにコピーする (途中のファイル名で書いてから入れ替える。中断・キャンセル可)
+export async function copyToLocal(src: string, dest: string, signal: AbortSignal, onProgress: (copied: number, total: number) => void): Promise<number> {
+  const total = fs.statSync(src).size
+  const partial = `${dest}.partial`
+  fs.mkdirSync(path.dirname(dest), { recursive: true })
+  let copied = 0
+  const reader = fs.createReadStream(src, { highWaterMark: 4 * 1024 * 1024 })
+  reader.on("data", (chunk) => {
+    copied += chunk.length
+    onProgress(copied, total)
+  })
+  try {
+    await pipeline(reader, fs.createWriteStream(partial), { signal })
+  } catch (err) {
+    fs.rmSync(partial, { force: true })
+    throw err
+  }
+  if (fs.statSync(partial).size !== total) {
+    fs.rmSync(partial, { force: true })
+    throw new Error(`コピーの大きさが違います (${fs.statSync(partial).size} / ${total})`)
+  }
+  fs.renameSync(partial, dest)
+  return total
 }

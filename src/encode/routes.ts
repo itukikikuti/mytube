@@ -14,7 +14,7 @@ import { escapeHtml, formatDuration, formatSize } from "./html.js"
 import type { EncodeOutcome } from "./pipeline.js"
 import { BASE_FILE } from "./repair.js"
 import { encodeSettingsSchema, type EncodeSettings } from "./settings.js"
-import { listUploadFiles, listVideoNames, loadNasClasses, mediaPath, sourcePath, workDirFor, type NasClass } from "./sources.js"
+import { listUploadFiles, loadNasClasses, localSourceFor, mediaPath, sourcePath, workDirFor, type NasClass } from "./sources.js"
 
 // エンコード確認画面 (/encode)。既存の一覧・DB とは独立している
 export const encodeApp = new Hono()
@@ -206,8 +206,8 @@ const RES_RANGES: Record<string, [number, number]> = { "400": [0, 400], "480": [
 
 function nasMatches(f: NasFilter, jobs: Map<string, Job>): { name: string; cls: NasClass | undefined; job: Job | undefined }[] {
   const classes = loadNasClasses()
-  const names = listVideoNames()
-  const rows = [...names].map((name) => ({ name, cls: classes.get(name), job: jobs.get(`videos/${name}`) }))
+  // NAS は読まず、分類の一覧 (調査時の全本) から出す
+  const rows = [...classes.keys()].map((name) => ({ name, cls: classes.get(name), job: jobs.get(`videos/${name}`) }))
   const q = f.q.toLowerCase()
   const filtered = rows.filter(({ name, cls, job }) => {
     if (f.cat === "none" ? cls : f.cat !== "all" && cls?.cat !== f.cat) return false
@@ -478,7 +478,7 @@ function ownedJob(c: Context): Job | null {
 }
 
 function baseFileOf(job: Job): string | null {
-  return job.prepared?.base === "repaired" ? path.join(workDirFor(job.id), BASE_FILE) : sourcePath(job.file)
+  return job.prepared?.base === "repaired" ? path.join(workDirFor(job.id), BASE_FILE) : localSourceFor(job.file, job.id)
 }
 
 encodeApp.post("/worker/claim", (c) => {

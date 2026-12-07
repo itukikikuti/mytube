@@ -17,7 +17,7 @@ export type Prepared = {
   sourceSize: number
   // 元動画の情報 (表示用)
   source: { codec: string; width: number; height: number; fps: number; formatName: string; videoBitRate: number; audio: string[]; duration: number }
-  // 判定・エンコードの元にするファイル: source = 元のまま / repaired = 作業フォルダの base.mp4
+  // 判定・エンコードの元にするファイル: source = 元のまま (NAS の元はローカルのコピー) / repaired = 作業フォルダの base.mp4
   base: "source" | "repaired"
   baseSize: number
   // base の情報

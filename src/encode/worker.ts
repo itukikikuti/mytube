@@ -17,11 +17,11 @@ import { checkTools, evaluateAndEncode, type JobContext } from "./pipeline.js"
 import { probeMedia } from "./probe.js"
 import { CanceledError } from "./process.js"
 import { BASE_FILE, prepareSource } from "./repair.js"
-import { listUploadFiles, sourcePath, splitJobFile, workDirFor } from "./sources.js"
+import { copyToLocal, listUploadFiles, localSourceFor, sourcePath, splitJobFile, workDirFor } from "./sources.js"
 
 const POLL_MS = 3000
 const SCAN_MS = 30_000
-// 準備を先に済ませておく本数 (PC がすぐ取れるように。直したファイルはサーバーの作業フォルダに置くので多くしすぎない)
+// 準備 (NAS からのコピー + 直し) を先に済ませておく本数。エンコード中のワーカー (サーバー・PC) ごとに1本先読みする
 const PREPARE_AHEAD = 2
 const PREP_WORKER = "server-prep"
 const ENCODE_WORKER = "server"
@@ -94,6 +94,8 @@ function failOrCancel(job: Job, err: unknown, ctx: JobContext, elapsedMs: number
     const message = err instanceof Error ? err.message : String(err)
     ctx.log(`失敗: ${message}`)
     finishJob(job.id, "failed", { error: message, elapsedMs })
+    // ローカルのコピーは残さない (再試行のときはコピーからやり直す)
+    fs.rmSync(workDirFor(job.id), { recursive: true, force: true })
   }
 }
 
@@ -107,9 +109,16 @@ async function prepareJob(job: Job) {
   ctx.log(`準備を開始: ${job.file} (${job.attempts} 回目)`)
   try {
     const src = sourcePath(job.file)
-    if (!src || !fs.existsSync(src)) throw new Error(`元動画がありません: ${job.file}`)
+    const local = localSourceFor(job.file, job.id)
+    if (!src || !local || !fs.existsSync(src)) throw new Error(`元動画がありません: ${job.file}`)
+    // NAS の元は1回だけローカルにコピーし、以後の処理はすべてコピーで行う (NAS はハードディスクで遅いので何度も読まない)
+    if (local !== src && !fs.existsSync(local)) {
+      const t = Date.now()
+      const size = await copyToLocal(src, local, ctx.signal, (copied, total) => ctx.progress(`NAS からコピー中 ${Math.floor((copied / total) * 100)}%`, 0))
+      ctx.log(`NAS からコピーした (${size} バイト、${Math.round((Date.now() - t) / 1000)} 秒)`)
+    }
     ctx.progress("元動画を調べて直す", 0)
-    const prepared = await prepareSource(src, splitJobFile(job.file)!.rel, work, job.settings!.audioMaxKbps, job.settings!.maxShortSide, ctx)
+    const prepared = await prepareSource(local, splitJobFile(job.file)!.rel, work, job.settings!.audioMaxKbps, job.settings!.maxShortSide, ctx)
     finishPrepare(job.id, prepared, elapsed())
     ctx.log(`準備が終わった (${Math.round(elapsed() / 1000)} 秒)`)
   } catch (err) {
@@ -127,7 +136,7 @@ async function encodeJob(job: Job) {
   ctx.log(`判定・エンコードを開始 (サーバー)`)
   try {
     const prep = job.prepared!
-    const base = prep.base === "repaired" ? path.join(work, BASE_FILE) : sourcePath(job.file)
+    const base = prep.base === "repaired" ? path.join(work, BASE_FILE) : localSourceFor(job.file, job.id)
     if (!base || !fs.existsSync(base)) throw new Error("準備したファイルがありません (再試行してください)")
     const outcome = await evaluateAndEncode(base, prep, job.settings!, encWork, ctx)
     const result = await completeJob(job, outcome, outcome.output ?? null, ENCODE_WORKER, elapsed())
