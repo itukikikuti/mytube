@@ -326,7 +326,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   timings["合計"] = sec(Date.now() - t0)
   const ratio = encodedSize / sourceSize
   const reason = mustEncode
-    ? `${mustEncode} ため必ずエンコード (元の ${(ratio * 100).toFixed(1)}%)`
+    ? `${mustEncode}ため必ずエンコード (元の ${(ratio * 100).toFixed(1)}%)`
     : `元の ${(ratio * 100).toFixed(1)}% に縮小 (見込み ${((best?.estimate ?? 0) * 100).toFixed(0)}%)`
   ctx.log(`判定: エンコード結果を採用 (${reason})`)
   return {
