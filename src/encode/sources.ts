@@ -135,6 +135,24 @@ export function loadNasClasses(): Map<string, NasClass> {
 
 // ===== 結果を置く =====
 
+// NAS (CIFS) の一時的なエラー: 間を置いて何回かやり直す
+const TRANSIENT_CODES = new Set(["EIO", "EAGAIN", "EBUSY", "ETIMEDOUT", "ECONNRESET", "ECONNABORTED", "EHOSTDOWN", "EHOSTUNREACH", "ENETUNREACH", "ESTALE", "EPIPE"])
+const RETRY_WAITS_MS = [10_000, 30_000, 60_000, 120_000, 300_000]
+
+async function withRetry<T>(label: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn()
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? ""
+      if (err instanceof CanceledError || signal?.aborted || !TRANSIENT_CODES.has(code) || attempt >= RETRY_WAITS_MS.length) throw err
+      const wait = RETRY_WAITS_MS[attempt]
+      console.warn(`${label}: 一時的なエラー (${code})、${wait / 1000} 秒後にやり直す (${attempt + 1}/${RETRY_WAITS_MS.length})`)
+      await new Promise((resolve) => setTimeout(resolve, wait))
+    }
+  }
+}
+
 async function moveFile(from: string, to: string) {
   fs.mkdirSync(path.dirname(to), { recursive: true })
   try {
@@ -143,8 +161,15 @@ async function moveFile(from: string, to: string) {
     // 別のディスク (NAS) へは名前の変更で移せないので、途中のファイル名でコピーしてから入れ替える
     if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err
     const partial = `${to}.partial`
-    await fs.promises.copyFile(from, partial)
-    fs.renameSync(partial, to)
+    await withRetry("NAS への書き込み", async () => {
+      try {
+        await fs.promises.copyFile(from, partial)
+        fs.renameSync(partial, to)
+      } catch (err) {
+        fs.rmSync(partial, { force: true })
+        throw err
+      }
+    })
     fs.rmSync(from, { force: true })
   }
 }
@@ -156,7 +181,7 @@ export async function placeOutput(jobFile: string, output: string | null): Promi
   if (!dest || !src) throw new Error(`出力先が決められません: ${jobFile}`)
   // 念のため: 元動画を上書きしない
   if (path.resolve(dest.path) === path.resolve(src)) throw new Error(`出力先が元動画と同じです: ${dest.path}`)
-  fs.rmSync(dest.path, { force: true })
+  await withRetry("NAS の前の結果の削除", async () => fs.rmSync(dest.path, { force: true }))
   if (!output) return null
   await moveFile(output, dest.path)
   return { file: dest.file, size: fs.statSync(dest.path).size }
@@ -178,6 +203,10 @@ export const COPY_MBPS = Number(process.env.ENCODE_COPY_MBPS) || 5
 // NAS の元をローカルにコピーする (途中のファイル名で書いてから入れ替える。中断・キャンセル可)
 // mbps = 0 なら上限なし (速さを測るとき)
 export async function copyToLocal(src: string, dest: string, signal: AbortSignal, onProgress: (copied: number, total: number) => void, mbps = COPY_MBPS): Promise<number> {
+  return withRetry("NAS からのコピー", () => copyOnce(src, dest, signal, onProgress, mbps), signal)
+}
+
+async function copyOnce(src: string, dest: string, signal: AbortSignal, onProgress: (copied: number, total: number) => void, mbps: number): Promise<number> {
   const total = fs.statSync(src).size
   const partial = `${dest}.partial`
   fs.mkdirSync(path.dirname(dest), { recursive: true })
