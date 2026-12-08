@@ -1,6 +1,6 @@
 // エンコード用ワーカー (デスクトップ PC 用。サーバーの Web の API を通して、サーバーのワーカーと同じ待ち行列から取り合う)
 // PC は NAS に直接アクセスできないので、準備の済んだ元動画をサーバーから受け取り、結果をサーバーへ返す
-// - 優先度は低く (他の作業の邪魔をしない)。ジョブの間は PC がスリープしないようにする
+// - 優先度は低め (BelowNormal。他の作業の邪魔をしない)。ジョブの間は PC がスリープしないようにする
 // - 待ちが無くなったら、ほかの iris のセッション (SSH) や人が PC を使っていなければ休止する
 // 環境変数: ENCODE_SERVER (例 http://10.0.0.99:3332)、ENCODE_WORKER_TOKEN、ENCODE_WORKER_NAME (既定 pc)、ENCODE_WORK_DIR、ENCODE_HIBERNATE (1 で休止する)
 import { spawn, type ChildProcess } from "node:child_process"
@@ -196,8 +196,9 @@ async function canSleep(): Promise<string | null> {
 }
 
 async function main() {
+  // 優先度は BelowNormal (ユーザーのアプリ (Normal) より低いが、Idle のように止まりきらない)。子の ffmpeg も同じ優先度になる
   try {
-    os.setPriority(19)
+    os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL)
   } catch {}
   fs.mkdirSync(WORK_DIR, { recursive: true })
   console.log(`PC エンコードワーカー起動: server=${SERVER} name=${NAME} work=${WORK_DIR} hibernate=${HIBERNATE}`)
