@@ -36,6 +36,13 @@ export type Prepared = {
 
 export const BASE_FILE = "base.mp4"
 
+// 時刻を直せずエンコードするとき、元の表示時刻がまったく使えないか (B フレームがあるのに表示時刻 = 復号時刻、表示時刻が無い)
+// 使えないときだけデコードした順番から一定間隔で付け直す。重複・逆行が少しだけなら元の時刻のまま一定間隔にそろえ、
+// 元のコマ落ちの抜けはコマを繰り返して埋める (付け直すと抜けが詰まって音ズレするため)
+function timesUnusable(problem: string | null): boolean {
+  return !!problem && (problem.includes("表示時刻 = 復号時刻") || problem.includes("表示時刻の無い"))
+}
+
 function isMp4Container(name: string, info: MediaInfo): boolean {
   const ext = path.extname(name).toLowerCase()
   return (ext === ".mp4" || ext === ".m4v") && info.formatName.includes("mp4")
@@ -119,7 +126,7 @@ export async function prepareSource(src: string, name: string, work: string, aud
   else if (timestamps && v.codec !== "h264") mustEncode = `${v.codec} の時刻が壊れている`
   if (mustEncode) {
     ctx.log(`必ずエンコード: ${mustEncode}`)
-    return base({ mustEncode, byOrder: !!timestamps })
+    return base({ mustEncode, byOrder: !!timestamps && timesUnusable(timestamps) })
   }
 
   const containerOk = isMp4Container(name, info)
@@ -143,7 +150,7 @@ export async function prepareSource(src: string, name: string, work: string, aud
       const message = err instanceof Error ? err.message : String(err)
       ctx.log(`時刻を作り直せなかった: ${message}`)
       fs.rmSync(out, { force: true })
-      return base({ mustEncode: `時刻が壊れていて直せない (${message.split("\n")[0]})`, byOrder: true })
+      return base({ mustEncode: `時刻が壊れていて直せない (${message.split("\n")[0]})`, byOrder: timesUnusable(timestamps) })
     }
   } else {
     await runChecked("ffmpeg", [
@@ -169,7 +176,7 @@ export async function prepareSource(src: string, name: string, work: string, aud
   if (problems.length) {
     ctx.log(`直したものに問題: ${problems.join(" / ")}`)
     fs.rmSync(out, { force: true })
-    if (timestamps) return base({ mustEncode: `時刻が壊れていて直せない (${problems[0]})`, byOrder: true })
+    if (timestamps) return base({ mustEncode: `時刻が壊れていて直せない (${problems[0]})`, byOrder: timesUnusable(timestamps) })
     throw new Error(`MP4 への詰め直しに失敗: ${problems.join(" / ")}`)
   }
   const baseSize = fs.statSync(out).size
@@ -205,7 +212,20 @@ async function rebuildTimestamps(src: string, info: MediaInfo, work: string, out
   await runChecked("MP4Box", ["-quiet", "-nhml", "1", "v1.mp4"], { ...opts, cwd: dir })
   const nhml = fs.readdirSync(dir).find((f) => f.endsWith(".nhml"))
   if (!nhml) throw new Error("MP4Box が NHML を出さなかった")
-  const fixed = fixNhml(fs.readFileSync(path.join(dir, nhml), "utf8"), orig.map((p) => p.dts), step)
+  const nhmlText = fs.readFileSync(path.join(dir, nhml), "utf8")
+  // MP4Box が取り込まなかったパケット (中身がほぼ空のもの) を除いて、元のパケットと対応させる
+  const kept = alignPackets(orig.map((p) => p.size), parseNhml(nhmlText).map((sm) => Number(sm.attrs.get("dataLength"))))
+  const used = kept.map((i) => orig[i])
+  const dropped = orig.length - used.length
+  if (dropped) ctx.log(`MP4Box が取り込まなかった空に近いパケット: ${dropped} 個`)
+  // 1. 区間ごとにずらすやり方 (FC2・IPTD で確かめたもの)。だめなら 2. 表示の順番を元の時刻の流れに当てはめるやり方 (抜けをそのまま残す)
+  let fixed: { text: string; delay: number; splices: number; drift99: number; method: string }
+  try {
+    fixed = { ...fixNhml(nhmlText, used.map((p) => p.dts), step), method: "区間ごと" }
+  } catch (err) {
+    ctx.log(`区間ごとの作り直しができなかった (${err instanceof Error ? err.message : err})。元の時刻の流れに当てはめて作り直す`)
+    fixed = { ...slotNhml(nhmlText, used.map((p) => p.dts)), method: "元の時刻の流れに当てはめ" }
+  }
   fs.writeFileSync(path.join(dir, "fixed.nhml"), fixed.text)
   await runChecked("MP4Box", ["-quiet", "-add", "fixed.nhml", "-new", "v2.mp4"], { ...opts, cwd: dir })
   // 元の時刻の流れに合わせて映像を遅らせる量 (ffmpeg は入力ごとに最初の時刻を 0 にそろえるので、元の最初の時刻を引く)
@@ -220,10 +240,10 @@ async function rebuildTimestamps(src: string, info: MediaInfo, work: string, out
   // 映像の中身をそのまま使っているか: パケットの数が同じで、各パケットは元と同じか少しだけ小さい
   // (MP4Box はフレームごとの区切り (AUD 6バイト) と、キーフレームに入っているパラメータセット (SPS/PPS。avcC に移る) を取り除く)
   const outPackets = await videoPackets(out, "v:0", opts)
-  if (outPackets.length !== orig.length) throw new Error(`映像のパケット数が元と違う (${orig.length}/${outPackets.length})`)
-  const bad = orig.findIndex((p, i) => p.size - outPackets[i].size < 0 || p.size - outPackets[i].size > 512)
-  if (bad >= 0) throw new Error(`映像の中身が元と違う (${bad + 1} 番目のパケット: 元 ${orig[bad].size} / ${outPackets[bad].size} バイト)`)
-  return `時刻を ${rate}fps で作り直し (つなぎ目 ${fixed.splices} か所、元の時刻とのずれ 99% が ${fixed.drift99.toFixed(2)}秒以内)`
+  if (outPackets.length !== used.length) throw new Error(`映像のパケット数が元と違う (${used.length}/${outPackets.length})`)
+  const bad = used.findIndex((p, i) => p.size - outPackets[i].size < 0 || p.size - outPackets[i].size > 512)
+  if (bad >= 0) throw new Error(`映像の中身が元と違う (${bad + 1} 番目のパケット: 元 ${used[bad].size} / ${outPackets[bad].size} バイト)`)
+  return `時刻を作り直し (${fixed.method}、${rate}fps、つなぎ目 ${fixed.splices} か所、元の時刻とのずれ 99% が ${fixed.drift99.toFixed(2)}秒以内${dropped ? `、空に近いパケット ${dropped} 個を除く` : ""})`
 }
 
 const COMMON_RATES = ["24000/1001", "24", "25", "30000/1001", "30", "48", "50", "60000/1001", "60", "120"]
@@ -246,13 +266,74 @@ type NhmlSample = { attrs: Map<string, string>; start: number; end: number; clos
 // - 元で 1秒を超えて飛んでいるところをつなぎ目とし、つなぎ目のあとの最初のキーフレームから新しい区間にする
 // - 区間ごとに、元の時刻に一番合うずれ (フレーム単位、中央値) を足す
 // - つなぎ目とキーフレームの間のフレーム (参照先が切れている) は、次の区間の表示の直前の空き時刻に置く
-export function fixNhml(text: string, origDts: number[], step: number): { text: string; delay: number; splices: number; drift99: number } {
+function parseNhml(text: string): NhmlSample[] {
   const samples: NhmlSample[] = []
   for (const m of text.matchAll(/<NHNTSample\b([^>]*?)\s*(\/?>)/g)) {
     const attrs = new Map<string, string>()
     for (const a of m[1].matchAll(/(\w+)="([^"]*)"/g)) attrs.set(a[1], a[2])
     samples.push({ attrs, start: m.index!, end: m.index! + m[0].length, close: m[2] })
   }
+  return samples
+}
+
+function writeNhml(text: string, samples: NhmlSample[]): string {
+  let result = ""
+  let pos = 0
+  for (const s of samples) {
+    result += text.slice(pos, s.start) + `<NHNTSample ${[...s.attrs].map(([k, val]) => `${k}="${val}"`).join(" ")} ${s.close}`
+    pos = s.end
+  }
+  return result + text.slice(pos)
+}
+
+// 元のパケットと MP4Box が取り込んだサンプルを順番に対応させる。MP4Box は区切り (AUD) やパラメータセットを除くので
+// 大きさは元と同じか 512 バイトまで小さい。対応しない元のパケットは、中身がほぼ空 (1KB 以下) のものだけ許す
+export function alignPackets(origSizes: number[], nhmlSizes: number[]): number[] {
+  const kept: number[] = []
+  let j = 0
+  for (let i = 0; i < origSizes.length; i++) {
+    const diff = j < nhmlSizes.length ? origSizes[i] - nhmlSizes[j] : -1
+    if (diff >= 0 && diff <= 512) {
+      kept.push(i)
+      j++
+    } else if (origSizes[i] <= 1024) {
+      continue
+    } else {
+      throw new Error(`MP4Box のサンプルが元と対応しない (${i + 1} 番目: 元 ${origSizes[i]} バイト)`)
+    }
+  }
+  if (j !== nhmlSizes.length) throw new Error(`MP4Box のサンプルが余った (${nhmlSizes.length - j} 個)`)
+  if (origSizes.length - kept.length > Math.max(5, origSizes.length * 0.01)) throw new Error(`取り込まれなかったパケットが多すぎる (${origSizes.length - kept.length} 個)`)
+  return kept
+}
+
+// 表示の順番を、元の時刻の流れに当てはめて作り直す: k 番目に表示するフレームに、元で k 番目に来るパケットの時刻 (+ 並べ替えの遅れ) を付ける
+// 区間に分けないので、元のコマ落ちの抜けや細かい時刻の揺れもそのまま残る (中身・音声との位置は元どおり)
+export function slotNhml(text: string, origDts: number[]): { text: string; delay: number; splices: number; drift99: number } {
+  const samples = parseNhml(text)
+  const n = samples.length
+  if (n !== origDts.length) throw new Error(`フレーム数が元と違う (MP4Box ${n} / 元 ${origDts.length})`)
+  const TS = 90000
+  const slot = origDts.map((d) => Math.round((d - origDts[0]) * TS))
+  for (let i = 1; i < n; i++) if (!(slot[i] > slot[i - 1])) throw new Error("元の復号時刻が増えていない")
+  // MP4Box が POC から作った表示時刻の順位 = 表示の順番
+  const cts = samples.map((s) => Number(s.attrs.get("DTS")) + Number(s.attrs.get("CTSOffset") ?? 0))
+  const order = cts.map((c, i) => [c, i]).sort((a, b) => a[0] - b[0]).map(([, i]) => i)
+  const rank = new Array<number>(n)
+  order.forEach((i, k) => (rank[i] = k))
+  let delay = 0
+  for (let i = 0; i < n; i++) delay = Math.max(delay, slot[i] - slot[rank[i]])
+  samples.forEach((s, i) => {
+    s.attrs.set("DTS", String(slot[i]))
+    s.attrs.set("CTSOffset", String(slot[rank[i]] + delay - slot[i]))
+  })
+  const out = writeNhml(text.replace(/timeScale="\d+"/, `timeScale="${TS}"`), samples)
+  const gaps = slot.filter((t, i) => i > 0 && t - slot[i - 1] > TS).length
+  return { text: out, delay: origDts[0], splices: gaps, drift99: delay / TS }
+}
+
+export function fixNhml(text: string, origDts: number[], step: number): { text: string; delay: number; splices: number; drift99: number } {
+  const samples = parseNhml(text)
   const n = samples.length
   if (n !== origDts.length) throw new Error(`フレーム数が元と違う (MP4Box ${n} / 元 ${origDts.length})`)
   const dts = samples.map((s) => Number(s.attrs.get("DTS")))
