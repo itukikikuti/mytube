@@ -308,8 +308,9 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   const [basePackets, outPackets, outErrors] = await Promise.all([packetSummary(base, opts), packetSummary(muxed, opts), decodeErrors(muxed, opts)])
   const srcDuration = prep.byOrder ? basePackets.video.packets / rateValue(outputFrameRate(info)) : basePackets.video.duration
   const expected = Math.round(srcDuration * rateValue(rate))
+  // フレーム数は尺の照合と同じゆるさ (0.2 秒分まで) で比べる (時刻が大きく壊れた元は、一定間隔にしたときの数が数枚ずれることがある)
   const problems: string[] = []
-  if (Math.abs(outPackets.video.packets - expected) > 2) problems.push(`フレーム数が合わない (一定間隔にすると ${expected} / 結果 ${outPackets.video.packets})`)
+  if (Math.abs(outPackets.video.packets - expected) > Math.max(2, Math.round(rateValue(rate) * 0.2))) problems.push(`フレーム数が合わない (一定間隔にすると ${expected} / 結果 ${outPackets.video.packets})`)
   if (Math.abs(srcDuration - outPackets.video.duration) > Math.max(0.2, 2 / rateValue(rate))) problems.push(`映像の尺が合わない (元 ${srcDuration.toFixed(3)}秒 / 結果 ${outPackets.video.duration.toFixed(3)}秒)`)
   if (info.audios.length && Math.abs(basePackets.audio.duration - outPackets.audio.duration) > 0.5) problems.push(`音声の尺が合わない (元 ${basePackets.audio.duration.toFixed(2)}秒 / 結果 ${outPackets.audio.duration.toFixed(2)}秒)`)
   if (outErrors.length) problems.push(`結果のデコードでエラー ${outErrors.length} 件 (${outErrors[0]})`)
