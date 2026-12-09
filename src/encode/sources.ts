@@ -2,6 +2,12 @@
 // - upload: ~/mytube2/upload (サブフォルダも見る)。結果は encoded/<相対パス>.mp4
 // - videos: NAS の Videos の直下 (MyTube の一覧と同じ)。結果は Videos/encoded/<ファイル名>.mp4
 // どちらも元の動画は消さない・動かさない
+//
+// 【大事な決まり (2026-12-09 ユーザー指示)】
+// - 元の動画を消す処理は作らない。このコードの中で、書き込み・削除・移動をしてよいのは結果の置き場所 (encoded/ と Videos/encoded/) の中だけ
+//   (assertOutputPath で必ず確かめる)。元のフォルダ (upload/ と Videos の直下) には何もしない
+// - 将来、元を片づける機能を作るときも、消すのではなく NAS の別のフォルダ (例: Videos/_originals/) に移すだけにする。
+//   それもユーザーの明示的な指示があるまで作らない・行わない
 import fs from "node:fs"
 import path from "node:path"
 import { CanceledError } from "./process.js"
@@ -135,6 +141,28 @@ export function loadNasClasses(): Map<string, NasClass> {
 
 // ===== 結果を置く =====
 
+// 書き込み・削除・移動をしてよい場所か (結果の置き場所の中だけ)。外なら例外にする
+export function assertOutputPath(p: string): void {
+  const full = path.resolve(p)
+  const roots = [encodePaths.outputDir, path.join(encodePaths.videosDir, VIDEOS_OUTPUT_DIR_NAME)]
+  if (!roots.some((root) => full.startsWith(root + path.sep))) throw new Error(`結果の置き場所の外には書き込まない: ${full}`)
+}
+
+// 検査で不合格になった結果を、見比べ用に _rejected へ移す (消さない)。戻り値は「encoded/… / videos/…」の形
+export async function moveToRejected(outputFile: string): Promise<{ file: string } | null> {
+  const from = mediaPath(outputFile)
+  if (!from || !fs.existsSync(from)) return null
+  assertOutputPath(from)
+  const m = /^(encoded|videos\/encoded)\/(.+)$/.exec(outputFile)
+  if (!m) throw new Error(`結果のパスではない: ${outputFile}`)
+  const file = `${m[1]}/_rejected/${m[2]}`
+  const to = mediaPath(file)!
+  assertOutputPath(to)
+  fs.mkdirSync(path.dirname(to), { recursive: true })
+  await withRetry("不合格の結果の移動", async () => fs.renameSync(from, to))
+  return { file }
+}
+
 // NAS (CIFS) の一時的なエラー: 間を置いて何回かやり直す
 const TRANSIENT_CODES = new Set(["EIO", "EAGAIN", "EBUSY", "ETIMEDOUT", "ECONNRESET", "ECONNABORTED", "EHOSTDOWN", "EHOSTUNREACH", "ENETUNREACH", "ESTALE", "EPIPE"])
 const RETRY_WAITS_MS = [10_000, 30_000, 60_000, 120_000, 300_000]
@@ -181,6 +209,7 @@ export async function placeOutput(jobFile: string, output: string | null): Promi
   if (!dest || !src) throw new Error(`出力先が決められません: ${jobFile}`)
   // 念のため: 元動画を上書きしない
   if (path.resolve(dest.path) === path.resolve(src)) throw new Error(`出力先が元動画と同じです: ${dest.path}`)
+  assertOutputPath(dest.path)
   await withRetry("NAS の前の結果の削除", async () => fs.rmSync(dest.path, { force: true }))
   if (!output) return null
   await moveFile(output, dest.path)

@@ -6,6 +6,7 @@ import { encodePaths } from "./config.js"
 import type { Trial } from "./pipeline.js"
 import type { MediaInfo } from "./probe.js"
 import type { Prepared } from "./repair.js"
+import type { PlayCheck, Verify } from "./verify.js"
 import { defaultEncodeSettings, encodeSettingsSchema, type EncodeSettings } from "./settings.js"
 
 // エンコードの状態は既存の db.sqlite とは別のファイルに持つ (既存テーブルには触れない)
@@ -82,6 +83,10 @@ export type JobResult = {
   durations?: { source: number; encoded: number }
   worker?: string
   timings?: Record<string, number>
+  // 必ず通す検査の記録 (無いものは検査を強くする前の結果)
+  verify?: Verify
+  // 再生の確認で不合格になり、見比べ用に置き場所を移した結果 (採用しない)
+  rejectedFile?: string
 }
 
 export type Job = {
@@ -306,6 +311,25 @@ export function finishJob(id: number, status: "done" | "failed" | "canceled", fi
     Date.now(),
     id,
   )
+}
+
+// ===== 再生の確認 (PC の Chrome) =====
+
+// まだ再生を確かめていない、出力のある完了ジョブを1つ (新しく終わったものから)
+export function nextPlayCheck(): Job | null {
+  const rows = encodeDb().prepare("SELECT *, '' AS log FROM encode_jobs WHERE status = 'done' AND result IS NOT NULL ORDER BY finished_at DESC").all().map(toJob)
+  return rows.find((j) => j.result?.outputFile && !j.result.verify?.play) ?? null
+}
+
+export function savePlayCheck(id: number, play: PlayCheck, moved?: { file: string }): void {
+  const job = getJob(id)
+  if (!job?.result) return
+  const result: JobResult = { ...job.result, verify: { ...job.result.verify, play } }
+  if (moved) {
+    result.rejectedFile = moved.file
+    delete result.outputFile
+  }
+  encodeDb().prepare("UPDATE encode_jobs SET result = ? WHERE id = ?").run(JSON.stringify(result), id)
 }
 
 // ===== 解析結果 (ffprobe) のキャッシュ (upload の一覧用) =====

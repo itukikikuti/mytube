@@ -8,13 +8,15 @@ import { completeJob, repairText } from "./complete.js"
 import {
   appendLog, cancelAllQueued, claimNextJob, countQueued, countRunning, enqueueJob, enqueueNewJobs, finishJob, getJob, getMarker, listJobs, listProbes,
   loadSettings, readHeartbeats, requestCancel, retryJob, saveSettings, updateProgress, writeHeartbeat, type Job, type ProbeRow,
+  nextPlayCheck, savePlayCheck,
 } from "./db.js"
+import { VERIFY_LABELS, verifyStatus, type PlayCheck } from "./verify.js"
 import { encodePathSegments, sendFile } from "./files.js"
 import { escapeHtml, formatDuration, formatSize } from "./html.js"
 import type { EncodeOutcome } from "./pipeline.js"
 import { BASE_FILE } from "./repair.js"
 import { encodeSettingsSchema, type EncodeSettings } from "./settings.js"
-import { listUploadFiles, loadNasClasses, localSourceFor, mediaPath, sourcePath, workDirFor, type NasClass } from "./sources.js"
+import { listUploadFiles, loadNasClasses, localSourceFor, mediaPath, moveToRejected, sourcePath, workDirFor, type NasClass } from "./sources.js"
 
 // エンコード確認画面 (/encode)。既存の一覧・DB とは独立している
 export const encodeApp = new Hono()
@@ -71,6 +73,9 @@ function resultSummary(job: Job): string {
   if (!r) return ""
   const parts: string[] = []
   const cls = r.decision === "original" ? "encode-decision-original" : "encode-decision-encoded"
+  const v = verifyStatus(r.decision, r.verify)
+  if (r.rejectedFile) v.status = "fail"
+  parts.push(`<span class="encode-verify" data-verify="${v.status}" title="${escapeHtml(v.notes.join(" / "))}">${VERIFY_LABELS[v.status]}</span>`)
   parts.push(`<span class="${cls}">${escapeHtml(methodText(job))}</span>`)
   if (r.outputSize) parts.push(`<span>${formatSize(r.sourceSize)} → <strong>${formatSize(r.outputSize)}</strong> (${percentOf(r.sourceSize, r.outputSize)})</span>`)
   else parts.push(`<span>${formatSize(r.sourceSize)}</span>`)
@@ -359,6 +364,18 @@ function detailRows(job: Job): string {
   }
   if (r) {
     rows.push(["直し方", `<strong>${escapeHtml(methodText(job))}</strong>`])
+    const v = verifyStatus(r.decision, r.verify)
+    if (r.rejectedFile) v.status = "fail"
+    const vf = r.verify?.frames
+    const vm = r.verify?.vmaf
+    const vp = r.verify?.play
+    rows.push(["検査", [
+      `<strong class="encode-verify" data-verify="${v.status}">${VERIFY_LABELS[v.status]}</strong>${v.notes.length ? ` (${escapeHtml(v.notes.join(" / "))})` : ""}`,
+      vf ? `フレームの比較: 元 ${vf.source} 枚 / 結果 ${vf.output} 枚、元にあって無い ${vf.missing} 枚、増えた ${vf.extra} 枚 → ${vf.ok ? "合格" : "不合格"}` : "",
+      vm ? `全体の VMAF: 平均 ${vm.mean.toFixed(2)} / 下位1% ${vm.p1.toFixed(2)} / 最小 ${vm.min.toFixed(2)} / 一番低い1秒 ${vm.worst.toFixed(2)} (${formatDuration(vm.worstAt)}) → ${VERIFY_LABELS[vm.status]}` : "",
+      vp ? `再生 (Chrome): ${vp.ok ? "合格" : "不合格"} ${vp.positions.map((p) => `${formatDuration(p.s)}${p.ok ? "○" : "×"}`).join(" ")}${vp.error ? ` ${escapeHtml(vp.error)}` : ""}` : "",
+      r.rejectedFile ? `不合格のため結果を ${escapeHtml(r.rejectedFile)} に移した (採用しない)` : "",
+    ].filter(Boolean).join("<br>")])
     rows.push(["理由", escapeHtml(r.reason)])
     rows.push(["サイズ", r.outputSize ? `${formatSize(r.sourceSize)} → ${formatSize(r.outputSize)} (${percentOf(r.sourceSize, r.outputSize)})` : `${formatSize(r.sourceSize)} (出力なし)`])
     if (r.trials?.length) rows.push(["探索", r.trials.map((t) => `CRF ${t.crf}: VMAF ${t.vmaf.toFixed(2)} 見込み ${(t.estimate * 100).toFixed(0)}%`).join("<br>")])
@@ -550,4 +567,24 @@ encodeApp.post("/worker/jobs/:id{[0-9]+}/finish", async (c) => {
     finishJob(job.id, "failed", { error: message, elapsedMs })
     return c.json({ error: message }, 500)
   }
+})
+
+// ===== 再生の確認 (PC のワーカーが Chrome で行う) =====
+encodeApp.post("/worker/playcheck/claim", (c) => {
+  const job = nextPlayCheck()
+  if (!job?.result?.outputFile) return c.json({ job: null })
+  return c.json({ job: { id: job.id, url: `/encode/media/${encodePathSegments(job.result.outputFile)}`, outputFile: job.result.outputFile, duration: job.prepared?.source.duration ?? 0 } })
+})
+
+encodeApp.post("/worker/playcheck/:id{[0-9]+}", async (c) => {
+  const id = Number(c.req.param("id"))
+  const job = getJob(id)
+  const body = (await c.req.json()) as { outputFile: string; play: PlayCheck }
+  if (!job?.result?.outputFile || job.result.outputFile !== body.outputFile) return c.json({ error: "stale" }, 409)
+  const play: PlayCheck = { ok: !!body.play.ok, at: Date.now(), positions: (body.play.positions ?? []).slice(0, 20), error: body.play.error?.slice(0, 300) }
+  // 再生できなければ採用しない: 結果を _rejected へ移す (消さない)
+  const moved = play.ok ? undefined : (await moveToRejected(job.result.outputFile)) ?? undefined
+  savePlayCheck(id, play, moved)
+  appendLog(id, `[${new Date().toLocaleString("ja-JP", { hour12: false })}] 再生の確認 (Chrome): ${play.ok ? "合格" : `不合格${moved ? ` → ${moved.file} に移した` : ""}`} ${play.positions.map((p) => `${Math.round(p.s)}秒${p.ok ? "○" : "×"}${p.note ? `(${p.note})` : ""}`).join(" ")}${play.error ? ` ${play.error}` : ""}\n`)
+  return c.json({ ok: true })
 })

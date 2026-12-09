@@ -159,6 +159,84 @@ async function processJob(job: ClaimedJob) {
   }
 }
 
+// ===== 再生の確認 (必ず通す検査): Chrome (ヘッドレス) で、始め・途中・終わりから実際に再生して、エラーや止まりがないか =====
+const CHROME = process.env.ENCODE_CHROME ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+
+type PlayResult = { ok: boolean; positions: { s: number; ok: boolean; note?: string }[]; error?: string }
+
+async function playCheck(url: string, duration: number): Promise<PlayResult> {
+  const port = 9300 + Math.floor(Math.random() * 500)
+  const profile = path.join(WORK_DIR, "chrome-profile")
+  const chrome = spawn(CHROME, ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--autoplay-policy=no-user-gesture-required", "--mute-audio", "--no-first-run", "about:blank"], { stdio: "ignore", windowsHide: true })
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  try {
+    let target: { webSocketDebuggerUrl: string } | undefined
+    for (let i = 0; i < 40 && !target; i++) {
+      await sleep(500)
+      try { target = ((await (await fetch(`http://127.0.0.1:${port}/json`)).json()) as { type: string; webSocketDebuggerUrl: string }[]).find((t) => t.type === "page") } catch {}
+    }
+    if (!target) return { ok: false, positions: [], error: "Chrome を起動できない" }
+    const ws = new WebSocket(target.webSocketDebuggerUrl)
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j })
+    let id = 0
+    const pending = new Map<number, (v: unknown) => void>()
+    ws.onmessage = (m) => { const d = JSON.parse(String(m.data)); pending.get(d.id)?.(d); pending.delete(d.id) }
+    const evaluate = (expression: string) => new Promise<{ result?: { result?: { value?: string } } }>((resolve) => {
+      const i = ++id
+      pending.set(i, resolve as (v: unknown) => void)
+      ws.send(JSON.stringify({ id: i, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }))
+    })
+    const positions = [0, duration * 0.25, duration * 0.5, duration * 0.75, Math.max(0, duration - 8)].map((x) => Math.max(0, Math.floor(x)))
+    const script = `(async () => {
+      const v = document.createElement("video"); v.muted = true; document.body.appendChild(v)
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+      const out = { positions: [] }
+      v.src = ${JSON.stringify(SERVER + url)}
+      await new Promise((r) => { v.onloadedmetadata = r; v.onerror = r; setTimeout(r, 30000) })
+      if (v.error || !(v.duration > 0)) return JSON.stringify({ ok: false, positions: [], error: "読み込めない " + (v.error ? v.error.code + " " + v.error.message : "") })
+      for (const s of ${JSON.stringify(positions)}) {
+        v.currentTime = s
+        await new Promise((r) => { v.onseeked = r; setTimeout(r, 20000) })
+        const p = await Promise.race([v.play().then(() => "ok", (e) => "err " + e), wait(15000).then(() => "timeout")])
+        const t0 = v.currentTime
+        await wait(3000)
+        const moved = v.currentTime - t0
+        const ended = v.ended
+        const ok = !v.error && p === "ok" && (moved >= 1.5 || ended)
+        out.positions.push({ s, ok, note: ok ? undefined : (v.error ? v.error.code + " " + v.error.message : p !== "ok" ? p : "進まない " + moved.toFixed(2)) })
+        v.pause()
+        if (!ok) break
+      }
+      out.ok = out.positions.length === ${positions.length} && out.positions.every((x) => x.ok)
+      return JSON.stringify(out)
+    })()`
+    const r = await Promise.race([evaluate(script), sleep(240000).then(() => null)])
+    ws.close()
+    const value = r?.result?.result?.value
+    if (!value) return { ok: false, positions: [], error: "Chrome の確認が時間内に終わらない" }
+    return JSON.parse(value) as PlayResult
+  } finally {
+    chrome.kill()
+  }
+}
+
+// 手が空いているときに、まだ再生を確かめていない結果を1本確かめる。確かめたら true
+async function doPlayCheck(): Promise<boolean> {
+  const r = await postJson<{ job: { id: number; url: string; outputFile: string; duration: number } | null }>("/playcheck/claim", {})
+  const job = r.data?.job
+  if (!job) return false
+  const awake = keepAwake()
+  try {
+    const play = await playCheck(job.url, job.duration)
+    console.log(`${timestamp()} 再生の確認 #${job.id}: ${play.ok ? "合格" : "不合格"} ${JSON.stringify(play)}`)
+    const saved = await postJson(`/playcheck/${job.id}`, { outputFile: job.outputFile, play })
+    // 記録できなかったら続けて取りに行かない (同じものを繰り返さないように)
+    return saved.status === 200
+  } finally {
+    awake?.kill()
+  }
+}
+
 // 休止してよいか: ほかの iris のセッション (SSH) が無く、人が PC を触っておらず、画面・システムを起こしておく要求も無い
 async function canSleep(): Promise<string | null> {
   const script = [
@@ -216,6 +294,8 @@ async function main() {
         continue
       }
       pending = r.data?.pending ?? 0
+      // エンコードの仕事が無いときは、結果の再生の確認をする
+      if (await doPlayCheck().catch((err) => { console.error(`${timestamp()} 再生の確認に失敗:`, err instanceof Error ? err.message : err); return false })) continue
       // サーバーが Wake-on-LAN で起こした (この 3 時間以内) なら、自分で仕事をしていなくても休止してよい
       if (r.data?.wakeSentAt && Date.now() - r.data.wakeSentAt < 3 * 3600_000) worked = true
     } catch (err) {

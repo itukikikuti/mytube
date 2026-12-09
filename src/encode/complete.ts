@@ -25,6 +25,8 @@ export async function completeJob(job: Job, outcome: Omit<EncodeOutcome, "output
   const common = {
     repairs: prep.repairs, mustEncode: prep.mustEncode, sourceSize: prep.sourceSize, crf: outcome.crf, estimate: outcome.estimate,
     trials: outcome.trials, worker, timings: outcome.timings,
+    // 必ず通す検査の記録 (再生の確認はあとで PC が行う)
+    verify: { frames: prep.frameCheck, vmaf: outcome.vmaf },
   }
   let result: JobResult
   if (outcome.decision === "encoded") {

@@ -1,0 +1,35 @@
+// 結果の必ず通す検査の記録と、合格 / 要確認 / 不合格 の判定
+// - frames: 直したもの (詰め直し・時刻の作り直し) のフレームの中身を元と全部比べた結果
+// - vmaf: AV1 にしたものの全体の VMAF
+// - play: Chrome (PC のヘッドレス) で、始め・途中・終わりから実際に再生した結果
+import type { FrameCheck } from "./repair.js"
+import type { VmafCheck } from "./pipeline.js"
+
+export type PlayCheck = { ok: boolean; at: number; positions: { s: number; ok: boolean; note?: string }[]; error?: string }
+
+export type Verify = { frames?: FrameCheck; vmaf?: VmafCheck; play?: PlayCheck }
+
+export type VerifyStatus = "pass" | "review" | "fail" | "unchecked"
+
+export const VERIFY_LABELS: Record<VerifyStatus, string> = { pass: "合格", review: "要確認", fail: "不合格", unchecked: "未確認" }
+
+// decision: encoded (AV1) / repaired (直しただけ) / original (出力なし)
+export function verifyStatus(decision: string, verify: Verify | undefined): { status: VerifyStatus; notes: string[] } {
+  if (decision === "original") return { status: "pass", notes: ["出力なし (元のまま)"] }
+  const notes: string[] = []
+  if (!verify) return { status: "unchecked", notes: ["検査の記録なし (検査を強くする前の結果)"] }
+  let fail = false
+  let review = false
+  if (decision === "repaired" || verify.frames) {
+    if (!verify.frames) { review = true; notes.push("フレームの比較なし") }
+    else if (!verify.frames.ok) { fail = true; notes.push("フレームが元と違う") }
+  }
+  if (decision === "encoded") {
+    if (!verify.vmaf) { review = true; notes.push("VMAF なし") }
+    else if (verify.vmaf.status === "fail") { fail = true; notes.push("VMAF 不合格") }
+    else if (verify.vmaf.status === "review") { review = true; notes.push("VMAF 要確認") }
+  }
+  if (!verify.play) { review = true; notes.push("再生の確認待ち") }
+  else if (!verify.play.ok) { fail = true; notes.push("再生できない") }
+  return { status: fail ? "fail" : review ? "review" : "pass", notes }
+}

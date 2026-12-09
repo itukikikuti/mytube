@@ -8,6 +8,7 @@ import path from "node:path"
 import type { JobContext } from "./pipeline.js"
 import { packetSummary, probeMedia, timestampProblem, videoPackets, type AudioTrack, type MediaInfo } from "./probe.js"
 import { run, runChecked, type RunOptions } from "./process.js"
+import { rewriteTiming } from "./mp4time.js"
 
 // Web (ブラウザ) でそのまま再生できる映像・音声 (ユーザーと決めたルール)
 export const WEB_VIDEO_CODECS = new Set(["h264", "hevc", "av1", "vp9"])
@@ -32,7 +33,11 @@ export type Prepared = {
   // エンコードのとき、元の時刻を使わずデコードした順番から付け直す (時刻が壊れていて直せなかったとき)
   byOrder: boolean
   timestampProblem: string | null
+  // 直したもの (base) のフレームの中身を元と全部比べた結果 (必ず通す検査)
+  frameCheck?: FrameCheck
 }
+
+export type FrameCheck = { source: number; output: number; missing: number; extra: number; allowedMissing: number; allowedExtra: number; ok: boolean }
 
 export const BASE_FILE = "base.mp4"
 
@@ -140,11 +145,16 @@ export async function prepareSource(src: string, name: string, work: string, aud
   const out = path.join(work, BASE_FILE)
   const repairs: Prepared["repairs"] = []
   const notes: string[] = []
+  // つなぎ目の参照先の無いフレームを抜いた数 (フレームの比較で、元にあって結果に無くてよい枚数)
+  let droppedFrames = 0
+  let checked: FrameCheck | undefined
   if (timestamps) {
     try {
-      const note = await rebuildTimestamps(src, info, work, out, audio.args, ctx)
+      const rebuilt = await rebuildTimestamps(src, info, work, out, audio.args, ctx)
       repairs.push("ctts")
-      notes.push(note)
+      notes.push(rebuilt.note)
+      droppedFrames = rebuilt.droppedFrames
+      checked = rebuilt.check
     } catch (err) {
       // 直せなければエンコードする (元の時刻は使わず、デコードした順番から付け直す)
       const message = err instanceof Error ? err.message : String(err)
@@ -173,15 +183,32 @@ export async function prepareSource(src: string, name: string, work: string, aud
   if (!timestamps && srcPackets.video.packets !== outPackets.video.packets) problems.push(`映像のパケット数が違う (元 ${srcPackets.video.packets} / 直したもの ${outPackets.video.packets})`)
   if (info.audios.length && Math.abs(srcPackets.audio.duration - outPackets.audio.duration) > 0.5) problems.push(`音声の長さが違う (元 ${srcPackets.audio.duration.toFixed(2)}秒 / ${outPackets.audio.duration.toFixed(2)}秒)`)
   if (outInfo.audios.length !== info.audios.length) problems.push(`音声トラックの数が違う (元 ${info.audios.length} / ${outInfo.audios.length})`)
+  // 直したものの映像と音声の尺が合っているか (元にあるずれ + 0.3 秒まで)
+  if (info.audios.length) {
+    const sourceGap = Math.abs(srcPackets.video.duration - srcPackets.audio.duration)
+    const outGap = Math.abs(outPackets.video.duration - outPackets.audio.duration)
+    if (outGap > Math.max(0.5, sourceGap + 0.3)) problems.push(`映像と音声の尺が合わない (映像 ${outPackets.video.duration.toFixed(2)}秒 / 音声 ${outPackets.audio.duration.toFixed(2)}秒、元の差 ${sourceGap.toFixed(2)}秒)`)
+  }
   if (problems.length) {
     ctx.log(`直したものに問題: ${problems.join(" / ")}`)
     fs.rmSync(out, { force: true })
     if (timestamps) return base({ mustEncode: `時刻が壊れていて直せない (${problems[0]})`, byOrder: timesUnusable(timestamps) })
     throw new Error(`MP4 への詰め直しに失敗: ${problems.join(" / ")}`)
   }
+  // 必ず通す検査: 直したもののフレームの中身を元と全部比べる (ハッシュ)。元にあるフレームが1枚でも無い・違えば採用しない
+  // 時刻を作り直したときだけ、元のデコードでは出てこなかったフレームが少し増えるのは許す (中身はそのまま。元が壊れていて出せなかったもの)
+  ctx.progress("直したものを元と全部比べている", 0)
+  const check = checked ?? await compareFrames(src, `0:${v.index}`, out, opts, droppedFrames, timestamps ? undefined : 0)
+  ctx.log(`フレームの比較: 元 ${check.source} 枚 / 直したもの ${check.output} 枚、元にあって無いもの ${check.missing} 枚 (許すのは ${check.allowedMissing})、増えたもの ${check.extra} 枚 (許すのは ${check.allowedExtra}) → ${check.ok ? "合格" : "不合格"}`)
+  if (!check.ok) {
+    fs.rmSync(out, { force: true })
+    const why = `直したもののフレームが元と違う (元にあって無い ${check.missing} 枚、増えた ${check.extra} 枚)`
+    if (timestamps) return base({ mustEncode: `時刻が壊れていて直せない (${why})`, byOrder: timesUnusable(timestamps) })
+    throw new Error(`MP4 への詰め直しで${why}`)
+  }
   const baseSize = fs.statSync(out).size
   ctx.log(`直した: ${repairs.join("+")} → ${baseSize} バイト (元の ${(baseSize / sourceSize * 100).toFixed(1)}%)${notes.length ? ` / ${notes.join(" / ")}` : ""}`)
-  return base({ base: "repaired", baseSize, info: outInfo, repairs, notes })
+  return base({ base: "repaired", baseSize, info: outInfo, repairs, notes, frameCheck: check })
 }
 
 // ===== 時刻の作り直し (再エンコードなし) =====
@@ -189,7 +216,7 @@ export async function prepareSource(src: string, name: string, work: string, aud
 // 2. 元の時刻の流れ (1秒を超える空白 = つなぎ目) に合わせて、区間ごとに各フレームの時刻をずらす (NHML を書き換えて取り込み直す)
 // 3. 元の音声と合わせて MP4 にする
 // FC2-PPV-3144079・IPTD-400 で、デコードしたフレームが元と全部一致することを確かめたやり方 (2026-11-30)
-async function rebuildTimestamps(src: string, info: MediaInfo, work: string, out: string, audioArgList: string[], ctx: JobContext): Promise<string> {
+async function rebuildTimestamps(src: string, info: MediaInfo, work: string, out: string, audioArgList: string[], ctx: JobContext): Promise<{ note: string; droppedFrames: number; check?: FrameCheck }> {
   const opts: RunOptions = { signal: ctx.signal, cwd: work }
   const v = info.video!
   const dir = path.join(work, "ctts")
@@ -207,7 +234,8 @@ async function rebuildTimestamps(src: string, info: MediaInfo, work: string, out
 
   const h264 = path.join(dir, "v.h264")
   await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i", src, "-map", `0:${v.index}`, "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", h264], opts)
-  await runChecked("MP4Box", ["-quiet", "-add", `${h264}:fps=${rate}`, "-new", path.join(dir, "v1.mp4")], opts)
+  // 途中で切り替わる SPS/PPS も取り除かずに残す (先頭の1組だけにすると、切り替わったあとが崩れた絵になる。2026-12-09 に実際に起きた)
+  await runChecked("MP4Box", ["-quiet", "-add", `${h264}:fps=${rate}:xps_inband=all`, "-new", path.join(dir, "v1.mp4")], opts)
   fs.rmSync(h264, { force: true })
   await runChecked("MP4Box", ["-quiet", "-nhml", "1", "v1.mp4"], { ...opts, cwd: dir })
   const nhml = fs.readdirSync(dir).find((f) => f.endsWith(".nhml"))
@@ -218,7 +246,8 @@ async function rebuildTimestamps(src: string, info: MediaInfo, work: string, out
   const used = kept.map((i) => orig[i])
   const dropped = orig.length - used.length
   if (dropped) ctx.log(`MP4Box が取り込まなかった空に近いパケット: ${dropped} 個`)
-  type Fixed = { text: string; delay: number; splices: number; drift99: number; method: string; dropped?: number[] }
+  // times が無ければ MP4Box が POC から作った一定間隔の時刻 (v1.mp4) をそのまま使う
+  type Fixed = { text: string; delay: number; splices: number; drift99: number; method: string; dropped?: number[]; times?: Times }
   const note = (fixed: Fixed) => `時刻を作り直し (${fixed.method}、${rate}fps、つなぎ目 ${fixed.splices} か所、元の時刻とのずれ 99% が ${fixed.drift99.toFixed(2)}秒以内${dropped ? `、空に近いパケット ${dropped} 個を除く` : ""}${fixed.dropped?.length ? `、つなぎ目の参照先の無いフレーム ${fixed.dropped.length} 枚を除く` : ""})`
   // 1. 区間ごとにずらすやり方 (FC2・IPTD で確かめたもの)
   // 2. (元の時刻が少しずつ縮んで音ズレしている動画だけ) MP4Box の一定間隔のまま使う。中身と尺を確かめてから採用
@@ -235,9 +264,9 @@ async function rebuildTimestamps(src: string, info: MediaInfo, work: string, out
       const constant: Fixed = { text: nhmlText, delay: info.startTime, splices: 0, drift99: 0, method: "一定間隔 (音声に合わせる)" }
       try {
         await build(constant)
-        await verifySameFrames(src, out, used.length, info, opts, ctx)
+        const check = await verifySameFrames(src, out, used.length, info, opts, ctx)
         fs.rmSync(dir, { recursive: true, force: true })
-        return note(constant)
+        return { note: note(constant), droppedFrames: 0, check }
       } catch (e2) {
         ctx.log(`一定間隔の作り直しは採用しない (${e2 instanceof Error ? e2.message : e2})`)
       }
@@ -249,20 +278,24 @@ async function rebuildTimestamps(src: string, info: MediaInfo, work: string, out
   }
   await build(fixed)
   fs.rmSync(dir, { recursive: true, force: true })
-  return note(fixed)
+  return { note: note(fixed), droppedFrames: fixed.dropped?.length ?? 0 }
 
   // NHML から映像を作って元の音声と合わせ、映像の中身が元のパケットと対応しているかを確かめる
   async function build(fixed: Fixed) {
-    fs.writeFileSync(path.join(dir, "fixed.nhml"), fixed.text)
-    fs.rmSync(path.join(dir, "v2.mp4"), { force: true })
-    await runChecked("MP4Box", ["-quiet", "-add", "fixed.nhml", "-new", "v2.mp4"], { ...opts, cwd: dir })
+    // NHML を MP4Box に取り込み直すと途中の SPS/PPS が消えるので、v1.mp4 の時刻の表だけを書き換える (中身はそのまま)
+    const v2 = path.join(dir, "v2.mp4")
+    fs.rmSync(v2, { force: true })
+    if (fixed.times) rewriteTiming(path.join(dir, "v1.mp4"), v2, fixed.times.dts, fixed.times.cts, fixed.times.timescale)
+    else fs.copyFileSync(path.join(dir, "v1.mp4"), v2)
+    // つなぎ目の参照先の無いフレームは、音声と合わせるときに落とす (サンプルの番号で指定)
+    const dropExpr = (fixed.dropped ?? []).map((i) => `eq(n\\,${i})`).join("+")
     // 元の時刻の流れに合わせて映像を遅らせる量 (ffmpeg は入力ごとに最初の時刻を 0 にそろえるので、元の最初の時刻を引く)
     const delay = fixed.delay - info.startTime
     await runChecked("ffmpeg", [
       "-hide_banner", "-nostdin", "-v", "error", "-y",
       ...(Math.abs(delay) > 0.0005 ? ["-itsoffset", delay.toFixed(6)] : []), "-i", path.join(dir, "v2.mp4"), "-i", src,
       "-map", "0:v:0", ...info.audios.map((t) => ["-map", `1:${t.index}`]).flat(),
-      "-c:v", "copy", ...audioArgList, "-sn", "-dn", "-movflags", "+faststart", out,
+      "-c:v", "copy", ...(dropExpr ? ["-bsf:v", `noise=drop=${dropExpr}`] : []), ...audioArgList, "-sn", "-dn", "-movflags", "+faststart", out,
     ], opts)
     // 映像の中身をそのまま使っているか: パケットの数が同じで、各パケットは元と同じか少しだけ小さい
     // (MP4Box はフレームごとの区切り (AUD 6バイト) と、キーフレームに入っているパラメータセット (SPS/PPS。avcC に移る) を取り除く)
@@ -306,32 +339,42 @@ async function constantRateApplies(src: string, info: MediaInfo, dts: number[], 
   return null
 }
 
+// フレームの中身 (デコードした絵のハッシュ) を元と結果で全部比べる
+// allowedExtra を省くと、元の 0.1% (最低 2 枚) まで増えるのを許す (元のデコードで出てこなかったフレーム)
+export async function frameHashes(file: string, map: string, opts: RunOptions): Promise<{ counts: Map<string, number>; total: number }> {
+  const counts = new Map<string, number>()
+  let total = 0
+  await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-i", file, "-map", map, "-fps_mode", "passthrough", "-f", "framemd5", "-"], {
+    ...opts,
+    onStdout: (line) => {
+      if (line.startsWith("#")) return
+      const hash = line.split(",").pop()?.trim()
+      if (!hash) return
+      counts.set(hash, (counts.get(hash) ?? 0) + 1)
+      total++
+    },
+  })
+  return { counts, total }
+}
+
+export async function compareFrames(src: string, srcMap: string, out: string, opts: RunOptions, allowedMissing = 0, allowedExtra?: number): Promise<FrameCheck> {
+  const [a, b] = await Promise.all([frameHashes(src, srcMap, opts), frameHashes(out, "0:v:0", opts)])
+  let missing = 0
+  for (const [hash, n] of a.counts) missing += Math.max(0, n - (b.counts.get(hash) ?? 0))
+  const extra = b.total - (a.total - missing)
+  const extraLimit = allowedExtra ?? Math.max(2, Math.ceil(a.total * 0.001))
+  return { source: a.total, output: b.total, missing, extra, allowedMissing, allowedExtra: extraLimit, ok: a.total > 0 && missing <= allowedMissing && extra >= 0 && extra <= extraLimit }
+}
+
 // 一定間隔で作り直したものを採用する前の確かめ: デコードしたフレームの中身が元と全部同じで、映像と音声の尺が合う
-async function verifySameFrames(src: string, out: string, packets: number, info: MediaInfo, opts: RunOptions, ctx: JobContext) {
-  const hashes = async (file: string, map: string) => {
-    const counts = new Map<string, number>()
-    let total = 0
-    await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-i", file, "-map", map, "-fps_mode", "passthrough", "-f", "framemd5", "-"], {
-      ...opts,
-      onStdout: (line) => {
-        if (line.startsWith("#")) return
-        const hash = line.split(",").pop()?.trim()
-        if (!hash) return
-        counts.set(hash, (counts.get(hash) ?? 0) + 1)
-        total++
-      },
-    })
-    return { counts, total }
-  }
+async function verifySameFrames(src: string, out: string, packets: number, info: MediaInfo, opts: RunOptions, ctx: JobContext): Promise<FrameCheck> {
   ctx.log("確かめ: 元と作り直したものを全部デコードして、フレームの中身を比べる")
-  const [a, b] = await Promise.all([hashes(src, `0:${info.video!.index}`), hashes(out, "0:v:0")])
-  if (!a.total) throw new Error("元をデコードできない")
-  for (const [hash, n] of a.counts) if ((b.counts.get(hash) ?? 0) < n) throw new Error(`元のフレームが作り直したものに無い (元 ${a.total} 枚 / ${b.total} 枚)`)
-  const extra = b.total - a.total
-  if (extra < 0 || extra > Math.max(2, Math.ceil(a.total * 0.001)) || b.total > packets) throw new Error(`フレームの数が合わない (元 ${a.total} 枚 / ${b.total} 枚)`)
+  const check = await compareFrames(src, `0:${info.video!.index}`, out, opts)
+  if (!check.ok || check.output > packets) throw new Error(`フレームが元と違う (元 ${check.source} 枚 / ${check.output} 枚、元にあって無い ${check.missing} 枚、増えた ${check.extra} 枚)`)
   const s = await packetSummary(out, opts)
   if (!(Math.abs(s.video.duration - s.audio.duration) < 0.2)) throw new Error(`映像と音声の尺が合わない (映像 ${s.video.duration.toFixed(2)}秒 / 音声 ${s.audio.duration.toFixed(2)}秒)`)
-  ctx.log(`確かめた: フレーム 元 ${a.total} 枚がすべて同じ (作り直したもの ${b.total} 枚)、映像 ${s.video.duration.toFixed(2)}秒 / 音声 ${s.audio.duration.toFixed(2)}秒`)
+  ctx.log(`確かめた: フレーム 元 ${check.source} 枚がすべて同じ (作り直したもの ${check.output} 枚)、映像 ${s.video.duration.toFixed(2)}秒 / 音声 ${s.audio.duration.toFixed(2)}秒`)
+  return check
 }
 
 const COMMON_RATES = ["24000/1001", "24", "25", "30000/1001", "30", "48", "50", "60000/1001", "60", "120"]
@@ -397,7 +440,9 @@ export function alignPackets(origSizes: number[], nhmlSizes: number[]): number[]
 
 // 表示の順番を、元の時刻の流れに当てはめて作り直す: k 番目に表示するフレームに、元で k 番目に来るパケットの時刻 (+ 並べ替えの遅れ) を付ける
 // 区間に分けないので、元のコマ落ちの抜けや細かい時刻の揺れもそのまま残る (中身・音声との位置は元どおり)
-export function slotNhml(text: string, origDts: number[]): { text: string; delay: number; splices: number; drift99: number } {
+export type Times = { dts: number[]; cts: number[]; timescale: number }
+
+export function slotNhml(text: string, origDts: number[]): { text: string; delay: number; splices: number; drift99: number; times: Times } {
   const samples = parseNhml(text)
   const n = samples.length
   if (n !== origDts.length) throw new Error(`フレーム数が元と違う (MP4Box ${n} / 元 ${origDts.length})`)
@@ -411,16 +456,17 @@ export function slotNhml(text: string, origDts: number[]): { text: string; delay
   order.forEach((i, k) => (rank[i] = k))
   let delay = 0
   for (let i = 0; i < n; i++) delay = Math.max(delay, slot[i] - slot[rank[i]])
+  const times: Times = { dts: slot.slice(), cts: slot.map((_, i) => slot[rank[i]] + delay), timescale: TS }
   samples.forEach((s, i) => {
     s.attrs.set("DTS", String(slot[i]))
     s.attrs.set("CTSOffset", String(slot[rank[i]] + delay - slot[i]))
   })
   const out = writeNhml(text.replace(/timeScale="\d+"/, `timeScale="${TS}"`), samples)
   const gaps = slot.filter((t, i) => i > 0 && t - slot[i - 1] > TS).length
-  return { text: out, delay: origDts[0], splices: gaps, drift99: delay / TS }
+  return { text: out, delay: origDts[0], splices: gaps, drift99: delay / TS, times }
 }
 
-export function fixNhml(text: string, origDts: number[], step: number): { text: string; delay: number; splices: number; drift99: number; dropped: number[] } {
+export function fixNhml(text: string, origDts: number[], step: number): { text: string; delay: number; splices: number; drift99: number; dropped: number[]; times: Times } {
   const samples = parseNhml(text)
   const n = samples.length
   if (n !== origDts.length) throw new Error(`フレーム数が元と違う (MP4Box ${n} / 元 ${origDts.length})`)
@@ -504,5 +550,8 @@ export function fixNhml(text: string, origDts: number[], step: number): { text: 
   const tail = text.slice(last.end).replace(/^\s*<\/NHNTSample>/, "")
   const result = text.slice(0, samples[0].start) + elements.join("\n") + tail
   // 区間1を 0 始まりにしたぶん、元の時刻の流れに合わせるには映像をこれだけ遅らせる (秒)
-  return { text: result, delay: off[0] * step + origDts[0], splices: starts.length - 1, drift99, dropped: [...dropped] }
+  const timescale = Number(/timeScale="(\d+)"/.exec(text)?.[1])
+  if (!(timescale > 0)) throw new Error("NHML の timeScale が無い")
+  const times: Times = { dts: newd.map((d) => d * unit), cts: newc.map((c) => c * unit), timescale }
+  return { text: result, delay: off[0] * step + origDts[0], splices: starts.length - 1, drift99, dropped: [...dropped], times }
 }

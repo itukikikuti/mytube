@@ -20,6 +20,13 @@ export type JobContext = {
 
 export type Trial = { crf: number; vmaf: number; estimate: number }
 
+// エンコード結果の全体の VMAF (元 (直したもの) と比べる。必ず通す検査)
+// worst = 1秒ごとの平均の一番低いところ (どの区間かも記録)
+export type VmafCheck = { mean: number; p1: number; min: number; worst: number; worstAt: number; frames: number; status: "pass" | "review" | "fail" }
+
+// 判定の基準: 平均が低い、または 1秒でも極端に低い区間があれば不合格。少し低いところがあれば要確認
+export const VMAF_LIMITS = { failMean: 85, failWorst: 50, reviewMean: 92, reviewP1: 75, reviewWorst: 70 }
+
 export type EncodeOutcome = {
   // encoded = エンコード結果を採用 / base = 元のまま (準備で直したものがあればそれ)
   decision: "encoded" | "base"
@@ -30,6 +37,7 @@ export type EncodeOutcome = {
   // 採用したエンコード結果 (作業フォルダの中)
   output?: string
   encodedSize?: number
+  vmaf?: VmafCheck
   frames?: { source: number; encoded: number }
   durations?: { source: number; encoded: number }
   timings: Record<string, number>
@@ -314,6 +322,13 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   if (Math.abs(srcDuration - outPackets.video.duration) > Math.max(0.2, 2 / rateValue(rate))) problems.push(`映像の尺が合わない (元 ${srcDuration.toFixed(3)}秒 / 結果 ${outPackets.video.duration.toFixed(3)}秒)`)
   if (info.audios.length && Math.abs(basePackets.audio.duration - outPackets.audio.duration) > 0.5) problems.push(`音声の尺が合わない (元 ${basePackets.audio.duration.toFixed(2)}秒 / 結果 ${outPackets.audio.duration.toFixed(2)}秒)`)
   if (outErrors.length) problems.push(`結果のデコードでエラー ${outErrors.length} 件 (${outErrors[0]})`)
+  // 結果の映像と音声の尺が合っているか (元にあるずれ + 0.3 秒まで)。デコードした順に付け直すと、元の抜けや詰まりで映像の尺が変わり音ズレするため
+  if (info.audios.length) {
+    const sourceGap = Math.abs(basePackets.video.duration - basePackets.audio.duration)
+    const outGap = Math.abs(outPackets.video.duration - outPackets.audio.duration)
+    const limit = Math.max(0.5, sourceGap + 0.3)
+    if (outGap > limit) problems.push(`結果の映像と音声の尺が合わない (映像 ${outPackets.video.duration.toFixed(2)}秒 / 音声 ${outPackets.audio.duration.toFixed(2)}秒、元の差 ${sourceGap.toFixed(2)}秒)`)
+  }
   timings["検査"] = sec(Date.now() - tVerify)
   ctx.log(`検査: フレーム ${outPackets.video.packets} (一定間隔にすると ${expected})、映像 ${outPackets.video.duration.toFixed(3)}秒 (元 ${srcDuration.toFixed(3)}秒)` +
     (info.audios.length ? `、音声 ${outPackets.audio.duration.toFixed(2)}秒 (元 ${basePackets.audio.duration.toFixed(2)}秒)` : "") +
@@ -322,6 +337,25 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
     removeQuietly(muxed)
     if (mustEncode) throw new Error(`エンコード結果の検査で問題 (必ずエンコードするものなので元のままにはしない): ${problems.join(" / ")}`)
     return keep(`エンコード結果の検査で問題: ${problems.join(" / ")}`)
+  }
+  // ===== 7. 必ず通す検査: 全体の VMAF (元と比べる)。崩れた区間があれば採用しない =====
+  ctx.progress("全体の画質を測っている (VMAF)", 0.96)
+  const tVmaf = Date.now()
+  const fullLog = path.join(work, "full-vmaf.json")
+  const align = "settb=1/1000,setpts=N,format=yuv420p10le"
+  await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-noautorotate", "-i", muxed, "-noautorotate", "-i", base, "-lavfi",
+    `[0:v:0]${align}[d];[1:${v.index}]${filter},${align}[r];[d][r]libvmaf=n_threads=${threads}:log_fmt=json:log_path=${filterPath(fullLog)}`,
+    "-f", "null", "-"], opts)
+  const scores = (JSON.parse(fs.readFileSync(fullLog, "utf8")) as { frames: { metrics: { vmaf: number } }[] }).frames.map((x) => x.metrics.vmaf)
+  removeQuietly(fullLog)
+  const vmafCheck = summarizeVmaf(scores, rateValue(rate))
+  timings["VMAF"] = sec(Date.now() - tVmaf)
+  ctx.log(`全体の VMAF: 平均 ${vmafCheck.mean.toFixed(2)} / 下位1% ${vmafCheck.p1.toFixed(2)} / 最小 ${vmafCheck.min.toFixed(2)} / 1秒ごとの一番低いところ ${vmafCheck.worst.toFixed(2)} (${vmafCheck.worstAt.toFixed(0)}秒あたり)、${vmafCheck.frames} フレーム → ${vmafCheck.status === "pass" ? "合格" : vmafCheck.status === "review" ? "要確認" : "不合格"}`)
+  if (vmafCheck.status === "fail") {
+    removeQuietly(muxed)
+    const why = `全体の VMAF が基準に届かない (平均 ${vmafCheck.mean.toFixed(1)}、一番低い1秒 ${vmafCheck.worst.toFixed(1)})`
+    if (mustEncode) throw new Error(`エンコード結果の検査で不合格 (必ずエンコードするものなので元のままにはしない): ${why}`)
+    return { ...keep(`エンコード結果の検査で不合格: ${why}`), vmaf: vmafCheck }
   }
   const encodedSize = fs.statSync(muxed).size
   timings["合計"] = sec(Date.now() - t0)
@@ -334,8 +368,35 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
     decision: "encoded", reason, crf, estimate: best?.estimate, trials: trialList, output: muxed, encodedSize,
     frames: { source: basePackets.video.packets, encoded: outPackets.video.packets },
     durations: { source: srcDuration, encoded: outPackets.video.duration },
+    vmaf: vmafCheck,
     timings,
   }
+}
+
+export function summarizeVmaf(scores: number[], fps: number): VmafCheck {
+  const n = scores.length
+  if (!n) return { mean: 0, p1: 0, min: 0, worst: 0, worstAt: 0, frames: 0, status: "fail" }
+  const sorted = [...scores].sort((a, b) => a - b)
+  const mean = scores.reduce((a, b) => a + b, 0) / n
+  const p1 = sorted[Math.min(n - 1, Math.floor(n * 0.01))]
+  const win = Math.max(1, Math.round(fps))
+  let worst = Infinity
+  let worstAt = 0
+  let sum = 0
+  for (let i = 0; i < n; i++) {
+    sum += scores[i]
+    if (i >= win) sum -= scores[i - win]
+    if (i >= Math.min(win, n) - 1) {
+      const avg = sum / Math.min(win, i + 1)
+      if (avg < worst) {
+        worst = avg
+        worstAt = (i + 1 - Math.min(win, i + 1)) / fps
+      }
+    }
+  }
+  const L = VMAF_LIMITS
+  const status = mean < L.failMean || worst < L.failWorst ? "fail" : mean < L.reviewMean || p1 < L.reviewP1 || worst < L.reviewWorst ? "review" : "pass"
+  return { mean, p1, min: sorted[0], worst, worstAt, frames: n, status }
 }
 
 // 外部コマンドが使えるか (ワーカー起動時の確認)

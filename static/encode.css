@@ -750,3 +750,10 @@ body:has(#encode-modal[open]) {
 #encode-header.settings-open {
   position: static;
 }
+
+/* 検査の結果 (合格 / 要確認 / 不合格 / 未確認) */
+.encode-verify { font-weight: 700; }
+.encode-verify[data-verify="pass"] { color: #3a9c6a; }
+.encode-verify[data-verify="review"] { color: #b08a2e; }
+.encode-verify[data-verify="fail"] { color: #d6455d; }
+.encode-verify[data-verify="unchecked"] { color: var(--text-muted); }
