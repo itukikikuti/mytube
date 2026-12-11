@@ -202,6 +202,12 @@ async function moveFile(from: string, to: string) {
   }
 }
 
+// 作業フォルダのファイルを、結果の置き場所の中のファイルと入れ替える (途中のファイル名で書いてから入れ替える)
+export async function moveFileInto(from: string, to: string): Promise<void> {
+  assertOutputPath(to)
+  await moveFile(from, to)
+}
+
 // 結果 (output) を置き場所に移す。output が無ければ (元のまま) 前回の結果を消すだけ
 export async function placeOutput(jobFile: string, output: string | null): Promise<{ file: string; size: number } | null> {
   const dest = outputFor(jobFile)

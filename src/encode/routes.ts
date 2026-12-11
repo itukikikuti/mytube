@@ -4,7 +4,8 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { Hono, type Context } from "hono"
 import { serveStatic } from "@hono/node-server/serve-static"
-import { completeJob, repairText } from "./complete.js"
+import { completeJob, completeVerify, repairText } from "./complete.js"
+import type { VerifyOutcome } from "./check.js"
 import {
   appendLog, cancelAllQueued, claimNextJob, countQueued, countRunning, enqueueJob, enqueueNewJobs, finishJob, getJob, getMarker, listJobs, listProbes,
   loadSettings, readHeartbeats, requestCancel, retryJob, saveSettings, updateProgress, writeHeartbeat, type Job, type ProbeRow,
@@ -113,7 +114,7 @@ function addButton(file: string): string {
 
 function statusBadge(job: Job | undefined): string {
   const status = job?.status ?? "none"
-  let text = STATUS_LABELS[status]
+  let text = (job?.kind === "verify" && status !== "done" ? "確かめ直し " : "") + STATUS_LABELS[status]
   if (job && status === "running") text += ` ${escapeHtml(job.stage)} ${Math.floor(job.progress * 100)}%${job.worker ? ` (${escapeHtml(workerLabel(job.worker))})` : ""}`
   if (job && status === "queued") text += job.phase === "encode" ? " (準備済み)" : ""
   return `<span class="encode-status" data-status="${status}">${text}</span>`
@@ -418,7 +419,7 @@ const SETTING_FIELDS: { key: keyof EncodeSettings; label: string; hint: string }
   { key: "targetQuality", label: "目標の VMAF", hint: "元と比べたサンプルの VMAF 平均。これを満たす一番大きい CRF を探す" },
   { key: "crfMin", label: "CRF 下限", hint: "ここでも目標に届かなければ元のまま (再生できない形式は必ずエンコード)" },
   { key: "crfMax", label: "CRF 上限", hint: "" },
-  { key: "shrinkRatio", label: "エンコードする見込みの大きさ", hint: "見込みが元のこの倍率以下ならエンコード (0.7 = 70%)" },
+  { key: "shrinkRatio", label: "エンコードする見込みの大きさ", hint: "見込み・実際の大きさ (音声も含めた全体) が元のこの倍率以下ならエンコード (0.9 = 90%)" },
   { key: "preset", label: "SVT-AV1 プリセット", hint: "小さいほど遅く高圧縮。探索も本番も同じ" },
   { key: "sampleSeconds", label: "サンプルの長さ (秒)", hint: "全体から1秒ずつ均等に集める" },
   { key: "svtParams", label: "SVT-AV1 追加パラメータ", hint: "例: tune=0 (見た目の画質向け)" },
@@ -494,8 +495,16 @@ function ownedJob(c: Context): Job | null {
   return job && job.status === "running" && job.phase === "encode" && job.worker === workerName(c) ? job : null
 }
 
-function baseFileOf(job: Job): string | null {
-  return job.prepared?.base === "repaired" ? path.join(workDirFor(job.id), BASE_FILE) : localSourceFor(job.file, job.id)
+// PC が受け取るファイル: original = 元 (サーバーのコピー) / base = 直したもの / output = 確かめ直す結果
+function workerFile(job: Job, what: string): string | null {
+  if (what === "original") return localSourceFor(job.file, job.id)
+  if (what === "base") return job.prepared?.base === "repaired" ? path.join(workDirFor(job.id), BASE_FILE) : null
+  if (what === "output") return job.kind === "verify" && job.result?.outputFile ? mediaPath(job.result.outputFile) : null
+  return null
+}
+
+function fileInfo(file: string | null) {
+  return file && fs.existsSync(file) ? { size: fs.statSync(file).size, name: path.basename(file) } : null
 }
 
 encodeApp.post("/worker/claim", (c) => {
@@ -503,20 +512,21 @@ encodeApp.post("/worker/claim", (c) => {
   writeHeartbeat(name, "待機中")
   const job = claimNextJob("encode", name, loadSettings())
   if (!job) return c.json({ job: null, pending: countQueued() + countRunning("prepare"), wakeSentAt: getMarker("wake_sent_at") })
-  const base = baseFileOf(job)
-  if (!base || !fs.existsSync(base)) {
+  const files = { original: fileInfo(workerFile(job, "original")), base: fileInfo(workerFile(job, "base")), output: fileInfo(workerFile(job, "output")) }
+  if (!files.original || (job.prepared?.base === "repaired" && !files.base) || (job.kind === "verify" && !files.output)) {
     finishJob(job.id, "failed", { error: "準備したファイルがありません (再試行してください)", elapsedMs: job.elapsedMs })
     return c.json({ job: null, pending: countQueued(), wakeSentAt: 0 })
   }
   writeHeartbeat(name, `#${job.id} を処理中`)
-  appendLog(job.id, `[${new Date().toLocaleString("ja-JP", { hour12: false })}] ${workerLabel(name)} が判定・エンコードを担当\n`)
-  return c.json({ job: { id: job.id, file: job.file, settings: job.settings, prepared: job.prepared, sourceSize: fs.statSync(base).size, sourceName: path.basename(base) }, pending: 0 })
+  appendLog(job.id, `[${new Date().toLocaleString("ja-JP", { hour12: false })}] ${workerLabel(name)} が${job.kind === "verify" ? "確かめ直し" : "判定・エンコード"}を担当\n`)
+  const old = job.result ? { decision: job.result.decision, reason: job.result.reason, prepNotes: job.result.prepNotes ?? [] } : null
+  return c.json({ job: { id: job.id, file: job.file, kind: job.kind, settings: job.settings, prepared: job.prepared, files, old }, pending: 0 })
 })
 
 encodeApp.get("/worker/jobs/:id{[0-9]+}/source", (c) => {
   const job = ownedJob(c)
-  const base = job && baseFileOf(job)
-  return base ? sendFile(c, base) : c.json({ error: "not yours" }, 409)
+  const file = job && workerFile(job, c.req.query("what") ?? "original")
+  return file ? sendFile(c, file) : c.json({ error: "not yours" }, 409)
 })
 
 encodeApp.post("/worker/jobs/:id{[0-9]+}/progress", async (c) => {
@@ -548,7 +558,7 @@ encodeApp.put("/worker/jobs/:id{[0-9]+}/output", async (c) => {
 encodeApp.post("/worker/jobs/:id{[0-9]+}/finish", async (c) => {
   const job = ownedJob(c)
   if (!job) return c.json({ error: "not yours" }, 409)
-  const body = (await c.req.json()) as { status: "done" | "failed" | "canceled"; outcome?: Omit<EncodeOutcome, "output">; error?: string; elapsedMs?: number; log?: string }
+  const body = (await c.req.json()) as { status: "done" | "failed" | "canceled"; outcome?: Omit<EncodeOutcome, "output">; verify?: VerifyOutcome; error?: string; elapsedMs?: number; log?: string }
   if (body.log) appendLog(job.id, body.log)
   const elapsedMs = job.elapsedMs + (Number(body.elapsedMs) || 0)
   writeHeartbeat(job.worker!, "待機中")
@@ -556,6 +566,17 @@ encodeApp.post("/worker/jobs/:id{[0-9]+}/finish", async (c) => {
     finishJob(job.id, body.status === "canceled" ? "canceled" : "failed", { error: body.error ?? "PC のワーカーで失敗", elapsedMs })
     if (body.status === "canceled") fs.rmSync(workDirFor(job.id), { recursive: true, force: true })
     return c.json({ ok: true })
+  }
+  if (job.kind === "verify" && body.verify) {
+    try {
+      const said = await completeVerify(job, body.verify, job.worker!, Number(body.elapsedMs) || 0)
+      appendLog(job.id, `[${new Date().toLocaleString("ja-JP", { hour12: false })}] 確かめ直し: ${said}\n`)
+      return c.json({ ok: true })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      finishJob(job.id, "failed", { error: message, elapsedMs })
+      return c.json({ error: message }, 500)
+    }
   }
   try {
     const remote = path.join(workDirFor(job.id), "remote-output.mp4")

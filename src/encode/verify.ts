@@ -4,10 +4,11 @@
 // - play: Chrome (PC のヘッドレス) で、始め・途中・終わりから実際に再生した結果
 import type { FrameCheck } from "./repair.js"
 import type { VmafCheck } from "./pipeline.js"
+import type { AvCheck } from "./check.js"
 
 export type PlayCheck = { ok: boolean; at: number; positions: { s: number; ok: boolean; note?: string }[]; error?: string }
 
-export type Verify = { frames?: FrameCheck; vmaf?: VmafCheck; play?: PlayCheck }
+export type Verify = { frames?: FrameCheck; vmaf?: VmafCheck; play?: PlayCheck; av?: AvCheck }
 
 export type VerifyStatus = "pass" | "review" | "fail" | "unchecked"
 
@@ -29,6 +30,7 @@ export function verifyStatus(decision: string, verify: Verify | undefined): { st
     else if (verify.vmaf.status === "fail") { fail = true; notes.push("VMAF 不合格") }
     else if (verify.vmaf.status === "review") { review = true; notes.push("VMAF 要確認") }
   }
+  if (verify.av && !verify.av.ok) { fail = true; notes.push("映像と音声の尺が合わない") }
   if (!verify.play) { review = true; notes.push("再生の確認待ち") }
   else if (!verify.play.ok) { fail = true; notes.push("再生できない") }
   return { status: fail ? "fail" : review ? "review" : "pass", notes }

@@ -33,8 +33,12 @@ export type Prepared = {
   // エンコードのとき、元の時刻を使わずデコードした順番から付け直す (時刻が壊れていて直せなかったとき)
   byOrder: boolean
   timestampProblem: string | null
-  // 直したもの (base) のフレームの中身を元と全部比べた結果 (必ず通す検査)
+  // 直したもの (base) のフレームの中身を元と全部比べた結果 (必ず通す検査。準備で済ませたとき = 一定間隔の作り直しのときだけ)
   frameCheck?: FrameCheck
+  // 元動画の情報 (直したものが検査で不合格になり、元からエンコードし直すときに使う)
+  sourceInfo?: MediaInfo
+  // 時刻を作り直したとき、わざと落とした つなぎ目の参照先の無いフレームの数 (フレームの比較で、元にあって結果に無くてよい枚数)
+  droppedFrames?: number
 }
 
 export type FrameCheck = { source: number; output: number; missing: number; extra: number; allowedMissing: number; allowedExtra: number; ok: boolean }
@@ -44,7 +48,7 @@ export const BASE_FILE = "base.mp4"
 // 時刻を直せずエンコードするとき、元の表示時刻がまったく使えないか (B フレームがあるのに表示時刻 = 復号時刻、表示時刻が無い)
 // 使えないときだけデコードした順番から一定間隔で付け直す。重複・逆行が少しだけなら元の時刻のまま一定間隔にそろえ、
 // 元のコマ落ちの抜けはコマを繰り返して埋める (付け直すと抜けが詰まって音ズレするため)
-function timesUnusable(problem: string | null): boolean {
+export function timesUnusable(problem: string | null): boolean {
   return !!problem && (problem.includes("表示時刻 = 復号時刻") || problem.includes("表示時刻の無い"))
 }
 
@@ -115,7 +119,7 @@ export async function prepareSource(src: string, name: string, work: string, aud
   const oversize = shortSide > maxShortSide ? `短辺 ${shortSide} が上限 ${maxShortSide} を超える` : null
   const base = (fields: Partial<Prepared>): Prepared => {
     const p: Prepared = {
-      sourceSize, source, base: "source", baseSize: sourceSize, info, repairs: [], notes: [], mustEncode: null, mustEncodeCap: !!fields.mustEncode, byOrder: false, timestampProblem: timestamps, ...fields,
+      sourceSize, source, base: "source", baseSize: sourceSize, info, repairs: [], notes: [], mustEncode: null, mustEncodeCap: !!fields.mustEncode, byOrder: false, timestampProblem: timestamps, sourceInfo: info, ...fields,
     }
     if (!p.mustEncode && oversize) {
       ctx.log(`必ずエンコード: ${oversize}`)
@@ -195,20 +199,10 @@ export async function prepareSource(src: string, name: string, work: string, aud
     if (timestamps) return base({ mustEncode: `時刻が壊れていて直せない (${problems[0]})`, byOrder: timesUnusable(timestamps) })
     throw new Error(`MP4 への詰め直しに失敗: ${problems.join(" / ")}`)
   }
-  // 必ず通す検査: 直したもののフレームの中身を元と全部比べる (ハッシュ)。元にあるフレームが1枚でも無い・違えば採用しない
-  // 時刻を作り直したときだけ、元のデコードでは出てこなかったフレームが少し増えるのは許す (中身はそのまま。元が壊れていて出せなかったもの)
-  ctx.progress("直したものを元と全部比べている", 0)
-  const check = checked ?? await compareFrames(src, `0:${v.index}`, out, opts, droppedFrames, timestamps ? undefined : 0)
-  ctx.log(`フレームの比較: 元 ${check.source} 枚 / 直したもの ${check.output} 枚、元にあって無いもの ${check.missing} 枚 (許すのは ${check.allowedMissing})、増えたもの ${check.extra} 枚 (許すのは ${check.allowedExtra}) → ${check.ok ? "合格" : "不合格"}`)
-  if (!check.ok) {
-    fs.rmSync(out, { force: true })
-    const why = `直したもののフレームが元と違う (元にあって無い ${check.missing} 枚、増えた ${check.extra} 枚)`
-    if (timestamps) return base({ mustEncode: `時刻が壊れていて直せない (${why})`, byOrder: timesUnusable(timestamps) })
-    throw new Error(`MP4 への詰め直しで${why}`)
-  }
+  // フレームの中身を元と全部比べる検査 (必ず通す) は、判定・エンコードの段階でワーカー (サーバー・PC) が行う (check.ts)
   const baseSize = fs.statSync(out).size
   ctx.log(`直した: ${repairs.join("+")} → ${baseSize} バイト (元の ${(baseSize / sourceSize * 100).toFixed(1)}%)${notes.length ? ` / ${notes.join(" / ")}` : ""}`)
-  return base({ base: "repaired", baseSize, info: outInfo, repairs, notes, frameCheck: check })
+  return base({ base: "repaired", baseSize, info: outInfo, repairs, notes, frameCheck: checked, droppedFrames })
 }
 
 // ===== 時刻の作り直し (再エンコードなし) =====

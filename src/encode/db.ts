@@ -59,11 +59,14 @@ export function encodeDb(): Database.Database {
   add("prepared", "TEXT")
   add("worker", "TEXT")
   add("lease_at", "INTEGER")
+  // process = 通常の処理 / verify = すでにある結果の確かめ直し (2026-12-11)
+  add("kind", "TEXT NOT NULL DEFAULT 'process'")
   return db
 }
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "canceled"
 export type JobPhase = "prepare" | "encode"
+export type JobKind = "process" | "verify"
 
 export type JobResult = {
   // encoded = AV1 にエンコード / repaired = 直しただけ (詰め直し・時刻の作り直し) / original = 元のまま (出力なし)
@@ -87,6 +90,8 @@ export type JobResult = {
   verify?: Verify
   // 再生の確認で不合格になり、見比べ用に置き場所を移した結果 (採用しない)
   rejectedFile?: string
+  // 準備の記録 (時刻の作り直しのやり方・落としたフレームの数など。確かめ直しで使う)
+  prepNotes?: string[]
 }
 
 export type Job = {
@@ -94,6 +99,7 @@ export type Job = {
   file: string
   status: JobStatus
   phase: JobPhase
+  kind: JobKind
   stage: string
   progress: number
   cancelRequested: boolean
@@ -117,6 +123,7 @@ const jobRowSchema = z.object({
   file: z.string(),
   status: z.enum(["queued", "running", "done", "failed", "canceled"]),
   phase: z.enum(["prepare", "encode"]),
+  kind: z.enum(["process", "verify"]),
   stage: z.string(),
   progress: z.number(),
   cancel_requested: z.number(),
@@ -148,6 +155,7 @@ function toJob(row: unknown): Job {
     file: r.file,
     status: r.status,
     phase: r.phase,
+    kind: r.kind,
     stage: r.stage,
     progress: r.progress,
     cancelRequested: r.cancel_requested === 1,
@@ -178,7 +186,7 @@ export function listJobs(): Job[] {
 }
 
 const RESET_FIELDS = `
-  status = 'queued', phase = 'prepare', stage = '', progress = 0, cancel_requested = 0, restart = 1,
+  status = 'queued', phase = 'prepare', kind = 'process', stage = '', progress = 0, cancel_requested = 0, restart = 1,
   prepared = NULL, result = NULL, error = NULL, log = '', elapsed_ms = 0, worker = NULL, lease_at = NULL,
   created_at = excluded.created_at, started_at = NULL, finished_at = NULL
 `
@@ -202,6 +210,32 @@ export function enqueueNewJobs(files: string[]): number {
     for (const file of files) added += insert.run(file, now).changes
     return added
   })()
+}
+
+// すでにある結果の確かめ直しを待ちに入れる (結果の記録はそのまま残す)
+export function enqueueVerify(id: number): boolean {
+  return encodeDb().prepare(`
+    UPDATE encode_jobs SET status = 'queued', phase = 'prepare', kind = 'verify', stage = '確かめ直し待ち', progress = 0, cancel_requested = 0, restart = 1,
+      prepared = NULL, error = NULL, worker = NULL, lease_at = NULL, created_at = ?, started_at = NULL, finished_at = NULL
+    WHERE id = ? AND status = 'done'
+  `).run(Date.now(), id).changes > 0
+}
+
+// 確かめ直しで合格: 検査の記録を残して完了に戻す
+export function saveVerified(id: number, result: JobResult, elapsedMs: number): void {
+  encodeDb().prepare(`
+    UPDATE encode_jobs SET status = 'done', kind = 'process', stage = '完了 (確かめ直し 合格)', progress = 1, result = ?, worker = NULL, lease_at = NULL, finished_at = ?, elapsed_ms = elapsed_ms + ?
+    WHERE id = ?
+  `).run(JSON.stringify(result), Date.now(), elapsedMs, id)
+}
+
+// 確かめ直しで不合格・要確認: 通常の処理としてやり直す (前の結果の記録は残す)
+export function requeueAsProcess(id: number, result: JobResult): void {
+  encodeDb().prepare(`
+    UPDATE encode_jobs SET status = 'queued', phase = 'prepare', kind = 'process', stage = 'やり直し待ち', progress = 0, cancel_requested = 0, restart = 1,
+      prepared = NULL, result = ?, error = NULL, worker = NULL, lease_at = NULL, created_at = ?, started_at = NULL, finished_at = NULL
+    WHERE id = ?
+  `).run(JSON.stringify(result), Date.now(), id)
 }
 
 // 待ちならすぐキャンセル、実行中ならワーカーに中断を頼む
@@ -299,12 +333,15 @@ export function isCancelRequested(id: number): boolean {
 
 export function finishJob(id: number, status: "done" | "failed" | "canceled", fields: { result?: JobResult; error?: string; elapsedMs: number }): void {
   encodeDb().prepare(`
-    UPDATE encode_jobs SET status = ?, stage = ?, progress = ?, result = ?, error = ?, elapsed_ms = ?, finished_at = ?, cancel_requested = 0, lease_at = NULL
-    WHERE id = ?
+    UPDATE encode_jobs SET status = ?1, stage = ?2, progress = ?3,
+      result = CASE WHEN kind = 'verify' AND ?4 IS NULL THEN result ELSE ?4 END,
+      error = ?5, elapsed_ms = ?6, finished_at = ?7, cancel_requested = 0, lease_at = NULL
+    WHERE id = ?8
   `).run(
     status,
     status === "done" ? "完了" : status === "failed" ? "失敗" : "キャンセル",
     status === "done" ? 1 : 0,
+    // 確かめ直しのジョブが失敗・キャンセルしたときは、前の結果の記録を残す
     fields.result ? JSON.stringify(fields.result) : null,
     fields.error ?? null,
     fields.elapsedMs,

@@ -10,7 +10,8 @@ import os from "node:os"
 import path from "node:path"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { evaluateAndEncode, type EncodeOutcome, type JobContext } from "./pipeline.js"
+import { runProcess, runVerify } from "./check.js"
+import type { JobContext } from "./pipeline.js"
 import { CanceledError, run } from "./process.js"
 import type { Prepared } from "./repair.js"
 import type { EncodeSettings } from "./settings.js"
@@ -26,7 +27,12 @@ const IDLE_BEFORE_SLEEP_MS = 10 * 60_000
 // 人が PC を触っていない時間がこれ以上なら休止してよい
 const CONSOLE_IDLE_MINUTES = 15
 
-type ClaimedJob = { id: number; file: string; settings: EncodeSettings; prepared: Prepared; sourceSize: number; sourceName: string }
+type FileInfo = { size: number; name: string } | null
+type ClaimedJob = {
+  id: number; file: string; kind: "process" | "verify"; settings: EncodeSettings; prepared: Prepared
+  files: { original: FileInfo; base: FileInfo; output: FileInfo }
+  old: { decision: string; reason: string; prepNotes: string[] } | null
+}
 
 function timestamp() {
   return new Date().toLocaleString("ja-JP", { hour12: false })
@@ -113,24 +119,39 @@ async function processJob(job: ClaimedJob) {
   fs.mkdirSync(work, { recursive: true })
   const awake = keepAwake()
   try {
-    log(`判定・エンコードを開始 (${os.hostname()})`)
-    // 1. 元 (準備で直したもの) を受け取る
-    const base = path.join(work, `source${path.extname(job.sourceName) || ".mp4"}`)
+    log(`${job.kind === "verify" ? "結果の確かめ直し" : "判定・エンコード"}を開始 (${os.hostname()})`)
+    // 1. 元・直したもの・(確かめ直しなら) 結果をサーバーから受け取る
     const t = Date.now()
-    const res = await api(`/jobs/${job.id}/source`, { signal: controller.signal })
-    if (!res.ok || !res.body) throw new Error(`元を受け取れませんでした (${res.status})`)
-    let received = 0
-    const body = Readable.fromWeb(res.body as never)
-    body.on("data", (chunk: Buffer) => {
-      received += chunk.length
-      ctx.progress(`元を受け取り中 ${Math.round((received / job.sourceSize) * 100)}%`, 0)
-    })
-    await pipeline(body, fs.createWriteStream(base), { signal: controller.signal })
-    if (fs.statSync(base).size !== job.sourceSize) throw new Error(`受け取った大きさが違います (${fs.statSync(base).size} / ${job.sourceSize})`)
+    const fetchFile = async (what: "original" | "base" | "output", info: { size: number; name: string }) => {
+      const dest = path.join(work, `${what}${path.extname(info.name) || ".mp4"}`)
+      const res = await api(`/jobs/${job.id}/source?what=${what}`, { signal: controller.signal })
+      if (!res.ok || !res.body) throw new Error(`${what} を受け取れませんでした (${res.status})`)
+      let received = 0
+      const body = Readable.fromWeb(res.body as never)
+      body.on("data", (chunk: Buffer) => {
+        received += chunk.length
+        ctx.progress(`${what === "original" ? "元" : what === "base" ? "直したもの" : "結果"}を受け取り中 ${Math.round((received / info.size) * 100)}%`, 0)
+      })
+      await pipeline(body, fs.createWriteStream(dest), { signal: controller.signal })
+      if (fs.statSync(dest).size !== info.size) throw new Error(`受け取った大きさが違います (${what} ${fs.statSync(dest).size} / ${info.size})`)
+      return dest
+    }
+    const original = await fetchFile("original", job.files.original!)
+    const base = job.files.base ? await fetchFile("base", job.files.base) : null
+    const output = job.kind === "verify" && job.files.output ? await fetchFile("output", job.files.output) : null
     const downloadSeconds = Math.round((Date.now() - t) / 100) / 10
-    log(`元を受け取った (${job.sourceSize} バイト、${downloadSeconds} 秒)`)
-    // 2. 判定・エンコード
-    const outcome = await evaluateAndEncode(base, job.prepared, job.settings, path.join(work, "enc"), ctx)
+    log(`受け取った (${[job.files.original, job.files.base, job.files.output].filter(Boolean).map((x) => x!.size).join(" + ")} バイト、${downloadSeconds} 秒)`)
+    if (job.kind === "verify") {
+      if (!output || !job.old) throw new Error("確かめる結果がありません")
+      const v = await runVerify(original, base, output, job.prepared, job.old.decision as "encoded" | "repaired", [job.old.reason, ...job.old.prepNotes], job.settings, path.join(work, "verify"), ctx)
+      await flush()
+      const fin = await postJson<{ error?: string }>(`/jobs/${job.id}/finish`, { status: "done", verify: v, elapsedMs: Date.now() - start, log: pendingLog })
+      if (fin.status !== 200) throw new Error(`完了を伝えられませんでした (${fin.status} ${fin.data?.error ?? ""})`)
+      console.log(`[job ${job.id}] 確かめ直し: ${v.status}`)
+      return
+    }
+    // 2. 判定・エンコード (直したものは、まず元とフレームを全部比べる)
+    const outcome = await runProcess(original, base, job.prepared, job.settings, work, ctx)
     outcome.timings["受け取り"] = downloadSeconds
     // 3. 結果を返す
     if (outcome.decision === "encoded" && outcome.output) {

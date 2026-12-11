@@ -8,6 +8,8 @@ services:
       - TZ=Asia/Tokyo
       # デスクトップ PC のエンコードワーカーが使う API の合言葉 (.env に置く。無ければ API は使えない)
       - ENCODE_WORKER_TOKEN=${ENCODE_WORKER_TOKEN:-}
+      # 結果に書き込む処理の記録に入れる版 (反映するときに .env に git の短いハッシュを書く)
+      - ENCODE_VERSION=${ENCODE_VERSION:-}
     volumes:
       - ./data:/app/data
       - nasvideos:/app/videos
@@ -29,6 +31,9 @@ services:
       - TZ=Asia/Tokyo
       - ENCODE_WAKE_MAC=${ENCODE_WAKE_MAC:-}
       - ENCODE_WAKE_ADDRESS=${ENCODE_WAKE_ADDRESS:-255.255.255.255}
+      - ENCODE_VERSION=${ENCODE_VERSION:-}
+      # NAS からのコピーの速さの上限 (MB/秒)
+      - ENCODE_COPY_MBPS=${ENCODE_COPY_MBPS:-5}
     volumes:
       - ./data:/app/data
       - nasvideos:/app/videos

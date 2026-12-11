@@ -8,16 +8,17 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { encodePaths } from "./config.js"
-import { completeJob } from "./complete.js"
+import { runProcess, runVerify } from "./check.js"
+import { completeJob, completeVerify } from "./complete.js"
 import {
   appendLog, claimNextJob, countQueued, countRunning, encodeDb, finishJob, finishPrepare, getMarker, isCancelRequested, listProbes, loadSettings,
   markRestartHandled, readHeartbeats, requeueJobsOf, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
 } from "./db.js"
-import { checkTools, evaluateAndEncode, type JobContext } from "./pipeline.js"
+import { checkTools, type JobContext } from "./pipeline.js"
 import { probeMedia } from "./probe.js"
 import { CanceledError } from "./process.js"
 import { BASE_FILE, prepareSource } from "./repair.js"
-import { copyToLocal, listUploadFiles, localSourceFor, sourcePath, splitJobFile, workDirFor } from "./sources.js"
+import { copyToLocal, listUploadFiles, localSourceFor, mediaPath, sourcePath, splitJobFile, workDirFor } from "./sources.js"
 
 const POLL_MS = 3000
 const SCAN_MS = 30_000
@@ -137,14 +138,24 @@ async function encodeJob(job: Job) {
   const work = workDirFor(job.id)
   const encWork = path.join(work, `enc-${ENCODE_WORKER}`)
   fs.rmSync(encWork, { recursive: true, force: true })
-  ctx.log(`判定・エンコードを開始 (サーバー)`)
+  ctx.log(job.kind === "verify" ? "結果の確かめ直しを開始 (サーバー)" : "判定・エンコードを開始 (サーバー)")
   try {
     const prep = job.prepared!
-    const base = prep.base === "repaired" ? path.join(work, BASE_FILE) : localSourceFor(job.file, job.id)
-    if (!base || !fs.existsSync(base)) throw new Error("準備したファイルがありません (再試行してください)")
-    const outcome = await evaluateAndEncode(base, prep, job.settings!, encWork, ctx)
-    const result = await completeJob(job, outcome, outcome.output ?? null, ENCODE_WORKER, elapsed())
-    ctx.log(`完了: ${result.reason}${result.outputFile ? ` → ${result.outputFile}` : ""} (${Math.round(elapsed() / 1000)} 秒)`)
+    const original = localSourceFor(job.file, job.id)
+    const base = prep.base === "repaired" ? path.join(work, BASE_FILE) : null
+    if (!original || !fs.existsSync(original) || (base && !fs.existsSync(base))) throw new Error("準備したファイルがありません (再試行してください)")
+    if (job.kind === "verify") {
+      const old = job.result!
+      const output = old.outputFile ? mediaPath(old.outputFile) : null
+      if (!output || !fs.existsSync(output)) throw new Error("確かめる結果のファイルがありません")
+      const v = await runVerify(original, base, output, prep, old.decision as "encoded" | "repaired", [old.reason, ...(old.prepNotes ?? [])], job.settings!, encWork, ctx)
+      const said = await completeVerify(job, v, ENCODE_WORKER, Date.now() - (job.startedAt ?? Date.now()))
+      ctx.log(`確かめ直し: ${said}`)
+    } else {
+      const outcome = await runProcess(original, base, prep, job.settings!, encWork, ctx)
+      const result = await completeJob(job, outcome, outcome.output ?? null, ENCODE_WORKER, elapsed())
+      ctx.log(`完了: ${result.reason}${result.outputFile ? ` → ${result.outputFile}` : ""} (${Math.round(elapsed() / 1000)} 秒)`)
+    }
   } catch (err) {
     failOrCancel(job, err, ctx, elapsed())
     fs.rmSync(encWork, { recursive: true, force: true })

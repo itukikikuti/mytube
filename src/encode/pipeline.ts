@@ -114,6 +114,30 @@ function aggregateMean(values: number[]): number {
   return values.length ? values.reduce((s, x) => s + x, 0) / values.length : 0
 }
 
+// 出力の形: 時刻は一定間隔 (rate) に作り直し、短辺・fps に上限。filter は元 (直したもの) から出力と同じ絵を作るフィルタ
+// 時刻が壊れていて直せなかったとき (byOrder) は、元の時刻を使わずデコードした順番から付け直す
+export function outputShape(info: MediaInfo, settings: EncodeSettings, byOrder: boolean): { rate: string; size: { w: number; h: number } | null; filter: string } {
+  const v = info.video!
+  const rate = cappedRate(outputFrameRate(info), settings.maxFps)
+  const size = scaledSize(v.width, v.height, settings.maxShortSide)
+  const reorder = byOrder ? `setpts=${v.startTime.toFixed(6)}/TB+N/(${outputFrameRate(info)})/TB` : ""
+  const filter = [reorder, `fps=${rate}`, size ? `scale=${size.w}:${size.h}:flags=lanczos` : ""].filter(Boolean).join(",")
+  return { rate, size, filter }
+}
+
+// 全体の VMAF: distorted (結果) を、reference (元) に filter を掛けたものとフレームごとに比べる
+export async function fullVmaf(distorted: string, reference: string, refMap: string, filter: string, fps: number, work: string, opts: RunOptions): Promise<VmafCheck> {
+  const threads = os.availableParallelism()
+  const log = path.join(work, "full-vmaf.json")
+  const align = "settb=1/1000,setpts=N,format=yuv420p10le"
+  await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-noautorotate", "-i", distorted, "-noautorotate", "-i", reference, "-lavfi",
+    `[0:v:0]${align}[d];[${refMap}]${filter},${align}[r];[d][r]libvmaf=n_threads=${threads}:log_fmt=json:log_path=${filterPath(log)}`,
+    "-f", "null", "-"], opts)
+  const scores = (JSON.parse(fs.readFileSync(log, "utf8")) as { frames: { metrics: { vmaf: number } }[] }).frames.map((x) => x.metrics.vmaf)
+  removeQuietly(log)
+  return summarizeVmaf(scores, fps)
+}
+
 export async function evaluateAndEncode(base: string, prep: Prepared, settings: EncodeSettings, work: string, ctx: JobContext): Promise<EncodeOutcome> {
   const opts: RunOptions = { signal: ctx.signal }
   const info = prep.info
@@ -124,11 +148,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   fs.mkdirSync(work, { recursive: true })
 
   // ===== 出力の形 (時刻は一定間隔に作り直す、短辺・fps に上限) =====
-  const rate = cappedRate(outputFrameRate(info), settings.maxFps)
-  const size = scaledSize(v.width, v.height, settings.maxShortSide)
-  // 時刻が壊れていて直せなかったときは、元の時刻を使わずデコードした順番から付け直す
-  const reorder = prep.byOrder ? `setpts=${v.startTime.toFixed(6)}/TB+N/(${outputFrameRate(info)})/TB` : ""
-  const filter = [reorder, `fps=${rate}`, size ? `scale=${size.w}:${size.h}:flags=lanczos` : ""].filter(Boolean).join(",")
+  const { rate, size, filter } = outputShape(info, settings, prep.byOrder)
   ctx.log(`出力: ${size ? `${size.w}x${size.h}` : `${v.width}x${v.height}`} ${rate}fps の一定間隔${prep.byOrder ? " (元の時刻が壊れているため、デコードした順番から付け直す)" : ""}`)
   const svt = (crf: number, maxKbps?: number) => [
     "-c:v", "libsvtav1", "-preset", String(settings.preset), "-crf", String(crf), "-pix_fmt", "yuv420p10le",
@@ -341,14 +361,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   // ===== 7. 必ず通す検査: 全体の VMAF (元と比べる)。崩れた区間があれば採用しない =====
   ctx.progress("全体の画質を測っている (VMAF)", 0.96)
   const tVmaf = Date.now()
-  const fullLog = path.join(work, "full-vmaf.json")
-  const align = "settb=1/1000,setpts=N,format=yuv420p10le"
-  await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-noautorotate", "-i", muxed, "-noautorotate", "-i", base, "-lavfi",
-    `[0:v:0]${align}[d];[1:${v.index}]${filter},${align}[r];[d][r]libvmaf=n_threads=${threads}:log_fmt=json:log_path=${filterPath(fullLog)}`,
-    "-f", "null", "-"], opts)
-  const scores = (JSON.parse(fs.readFileSync(fullLog, "utf8")) as { frames: { metrics: { vmaf: number } }[] }).frames.map((x) => x.metrics.vmaf)
-  removeQuietly(fullLog)
-  const vmafCheck = summarizeVmaf(scores, rateValue(rate))
+  const vmafCheck = await fullVmaf(muxed, base, `1:${v.index}`, filter, rateValue(rate), work, opts)
   timings["VMAF"] = sec(Date.now() - tVmaf)
   ctx.log(`全体の VMAF: 平均 ${vmafCheck.mean.toFixed(2)} / 下位1% ${vmafCheck.p1.toFixed(2)} / 最小 ${vmafCheck.min.toFixed(2)} / 1秒ごとの一番低いところ ${vmafCheck.worst.toFixed(2)} (${vmafCheck.worstAt.toFixed(0)}秒あたり)、${vmafCheck.frames} フレーム → ${vmafCheck.status === "pass" ? "合格" : vmafCheck.status === "review" ? "要確認" : "不合格"}`)
   if (vmafCheck.status === "fail") {
@@ -358,6 +371,11 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
     return { ...keep(`エンコード結果の検査で不合格: ${why}`), vmaf: vmafCheck }
   }
   const encodedSize = fs.statSync(muxed).size
+  // 実際の大きさ (音声も含めた全体) で判定する。見込みが外れて元の shrinkRatio 倍を超えたら採用しない (必ずエンコードするものは別)
+  if (!mustEncode && encodedSize > sourceSize * settings.shrinkRatio) {
+    removeQuietly(muxed)
+    return { ...keep(`エンコード結果が元の ${(encodedSize / sourceSize * 100).toFixed(1)}% (音声込み) で、${(settings.shrinkRatio * 100).toFixed(0)}% を超える`), vmaf: vmafCheck }
+  }
   timings["合計"] = sec(Date.now() - t0)
   const ratio = encodedSize / sourceSize
   const reason = mustEncode
