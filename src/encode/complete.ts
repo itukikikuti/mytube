@@ -37,7 +37,7 @@ export async function completeJob(job: Job, outcome: Omit<ProcessOutcome, "outpu
     verify: { frames: outcome.frameCheck ?? prep.frameCheck, vmaf: outcome.vmaf },
   }
   const stamped = async (file: string, r: Pick<JobResult, "decision" | "repairs" | "crf" | "verify">) => {
-    const line = metadataLine(r, prep)
+    const line = metadataLine(r, prep, job.settings ?? undefined)
     const out = path.join(work, "stamped.mp4")
     await writeMetadata(file, out, line)
     appendLog(job.id, `[${stamp()}] 処理の記録を書き込んだ: ${line}\n`)
@@ -78,7 +78,7 @@ export async function completeVerify(job: Job, v: VerifyOutcome, worker: string,
     const out = path.join(work, "stamped.mp4")
     fs.mkdirSync(work, { recursive: true })
     await fs.promises.copyFile(nasFile, local)
-    const line = metadataLine({ ...old, verify }, job.prepared!)
+    const line = metadataLine({ ...old, verify }, job.prepared!, job.settings ?? undefined)
     await writeMetadata(local, out, line)
     await moveFileInto(out, nasFile)
     const size = fs.statSync(nasFile).size

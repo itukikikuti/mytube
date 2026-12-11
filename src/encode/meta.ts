@@ -3,7 +3,8 @@
 import fs from "node:fs"
 import type { JobResult } from "./db.js"
 import { runChecked, type RunOptions } from "./process.js"
-import type { Prepared } from "./repair.js"
+import { audioDecisionForEncode, type Prepared } from "./repair.js"
+import type { EncodeSettings } from "./settings.js"
 
 export const ENCODE_VERSION = process.env.ENCODE_VERSION || "dev"
 
@@ -13,23 +14,31 @@ function gb(bytes: number) {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)}GB` : `${Math.round(bytes / 1e6)}MB`
 }
 
-// 例: MyTube 2026-12-11 / 処理: 時刻の作り直し + AV1 / CRF 32 / VMAF 94.9 (下位1% 91.4) / 元: H.264 1920x1080 10.8GB / c8975b2
-export function metadataLine(result: Pick<JobResult, "decision" | "repairs" | "crf" | "verify">, prep: Prepared, date = new Date()): string {
+// 例: MyTube 2026-12-11 / ctts fix + AV1 / CRF 32 / VMAF 94.9 (1% low 91.4) / source H.264 1920x1080 10.8GB / commit c8975b2
+// 見出しは短い英語の技術用語。エンコードしていないものは CRF・VMAF を書かない
+export function metadataLine(result: Pick<JobResult, "decision" | "repairs" | "crf" | "verify">, prep: Prepared, settings?: EncodeSettings, date = new Date()): string {
   const day = date.toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" })
-  const names: Record<string, string> = { ctts: "時刻の作り直し", remux: "MP4 への詰め直し", audio: "音声を Opus に" }
+  const names: Record<string, string> = { ctts: "ctts fix", remux: "remux", audio: "audio Opus" }
   const steps = result.repairs.map((r) => names[r] ?? r)
-  if (result.decision === "encoded") steps.push("AV1")
-  const parts = [`MyTube ${day}`, `処理: ${steps.join(" + ") || "なし"}`]
-  if (result.decision === "encoded") {
+  const encoded = result.decision === "encoded"
+  if (encoded) {
+    steps.push("AV1")
+    const info = prep.info
+    const maxShort = settings?.maxShortSide ?? 1080
+    if (info.video && Math.min(info.video.width, info.video.height) > maxShort) steps.push(`downscale ${maxShort}p`)
+    // エンコードのときに音声を Opus にした (上限より大きい・壊れている・aac/opus/mp3 以外)
+    const decide = audioDecisionForEncode(settings?.audioMaxKbps ?? 96)
+    if (!steps.includes("audio Opus") && info.audios.some((t) => !decide(t).copy && t.codec !== "opus")) steps.push("audio Opus")
+  }
+  const parts = [`MyTube ${day}`, steps.join(" + ") || "copy"]
+  if (encoded) {
     if (result.crf !== undefined) parts.push(`CRF ${result.crf}`)
     const v = result.verify?.vmaf
-    if (v) parts.push(`VMAF ${v.mean.toFixed(1)} (下位1% ${v.p1.toFixed(1)})`)
-  } else if (result.verify?.frames?.ok) {
-    parts.push("フレーム 元と一致")
+    if (v) parts.push(`VMAF ${v.mean.toFixed(1)} (1% low ${v.p1.toFixed(1)})`)
   }
   const s = prep.source
-  parts.push(`元: ${CODEC_NAMES[s.codec] ?? s.codec} ${s.width}x${s.height} ${gb(prep.sourceSize)}`)
-  parts.push(ENCODE_VERSION)
+  parts.push(`source ${CODEC_NAMES[s.codec] ?? s.codec} ${s.width}x${s.height} ${gb(prep.sourceSize)}`)
+  parts.push(`commit ${ENCODE_VERSION}`)
   return parts.join(" / ")
 }
 
