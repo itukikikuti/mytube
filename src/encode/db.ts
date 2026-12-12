@@ -266,6 +266,21 @@ export function requeueJobsOf(worker: string): number {
   `).run(worker).changes
 }
 
+// サーバーのワーカーが持っているはずなのに、いま処理していない実行中のジョブを待ちに戻す (失敗のあと残ったもの・中断されたもの)
+// active: いまサーバーで処理中のジョブの番号。準備は最初から、エンコード (判定) は準備の結果を使ってやり直す
+export function requeueOrphanedServerJobs(active: Set<number>, olderThanMs: number): number[] {
+  const d = encodeDb()
+  const rows = d.prepare("SELECT id, phase FROM encode_jobs WHERE status = 'running' AND worker IN ('server', 'server-prep') AND (lease_at IS NULL OR lease_at < ?)").all(Date.now() - olderThanMs) as { id: number; phase: string }[]
+  const ids: number[] = []
+  for (const r of rows) {
+    if (active.has(r.id)) continue
+    d.prepare(`UPDATE encode_jobs SET status = 'queued', stage = '再開待ち (止まっていたので待ちに戻した)', worker = NULL, lease_at = NULL,
+      restart = CASE WHEN phase = 'prepare' THEN 1 ELSE restart END WHERE id = ? AND status = 'running'`).run(r.id)
+    ids.push(r.id)
+  }
+  return ids
+}
+
 // 外のワーカー (PC) が長く連絡してこない実行中のジョブを待ちに戻す (休止・電源断など)
 export function requeueStaleJobs(olderThanMs: number): number {
   return encodeDb().prepare(`
@@ -333,21 +348,21 @@ export function isCancelRequested(id: number): boolean {
 
 export function finishJob(id: number, status: "done" | "failed" | "canceled", fields: { result?: JobResult; error?: string; elapsedMs: number }): void {
   encodeDb().prepare(`
-    UPDATE encode_jobs SET status = ?1, stage = ?2, progress = ?3,
-      result = CASE WHEN kind = 'verify' AND ?4 IS NULL THEN result ELSE ?4 END,
-      error = ?5, elapsed_ms = ?6, finished_at = ?7, cancel_requested = 0, lease_at = NULL
-    WHERE id = ?8
-  `).run(
+    UPDATE encode_jobs SET status = @status, stage = @stage, progress = @progress,
+      result = CASE WHEN kind = 'verify' AND @result IS NULL THEN result ELSE @result END,
+      error = @error, elapsed_ms = @elapsed, finished_at = @finished, cancel_requested = 0, lease_at = NULL
+    WHERE id = @id
+  `).run({
     status,
-    status === "done" ? "完了" : status === "failed" ? "失敗" : "キャンセル",
-    status === "done" ? 1 : 0,
+    stage: status === "done" ? "完了" : status === "failed" ? "失敗" : "キャンセル",
+    progress: status === "done" ? 1 : 0,
     // 確かめ直しのジョブが失敗・キャンセルしたときは、前の結果の記録を残す
-    fields.result ? JSON.stringify(fields.result) : null,
-    fields.error ?? null,
-    fields.elapsedMs,
-    Date.now(),
+    result: fields.result ? JSON.stringify(fields.result) : null,
+    error: fields.error ?? null,
+    elapsed: fields.elapsedMs,
+    finished: Date.now(),
     id,
-  )
+  })
 }
 
 // ===== 再生の確認 (PC の Chrome) =====

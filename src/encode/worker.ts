@@ -12,7 +12,7 @@ import { runProcess, runVerify } from "./check.js"
 import { completeJob, completeVerify } from "./complete.js"
 import {
   appendLog, claimNextJob, countQueued, countRunning, encodeDb, finishJob, finishPrepare, getMarker, isCancelRequested, listProbes, loadSettings,
-  markRestartHandled, readHeartbeats, requeueJobsOf, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
+  markRestartHandled, readHeartbeats, requeueJobsOf, requeueOrphanedServerJobs, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
 } from "./db.js"
 import { checkTools, type JobContext } from "./pipeline.js"
 import { probeMedia } from "./probe.js"
@@ -86,7 +86,19 @@ function jobContext(job: Job, worker: string): { ctx: JobContext; controller: Ab
   return { ctx, controller, elapsed, stop: () => clearInterval(watcher) }
 }
 
+// いまこのワーカーで処理中のジョブ (止まったジョブの見張りで、これ以外は待ちに戻す)
+const activeJobs = new Set<number>()
+
 function failOrCancel(job: Job, err: unknown, ctx: JobContext, elapsedMs: number) {
+  try {
+    failOrCancelUnsafe(job, err, ctx, elapsedMs)
+  } catch (e) {
+    // 記録できなくても枠は空ける (見張りが待ちに戻す)
+    console.error(`[job ${job.id}] 失敗の記録に失敗:`, e)
+  }
+}
+
+function failOrCancelUnsafe(job: Job, err: unknown, ctx: JobContext, elapsedMs: number) {
   if (err instanceof CanceledError) {
     ctx.log("キャンセルしました")
     finishJob(job.id, "canceled", { elapsedMs })
@@ -101,6 +113,15 @@ function failOrCancel(job: Job, err: unknown, ctx: JobContext, elapsedMs: number
 }
 
 async function prepareJob(job: Job) {
+  activeJobs.add(job.id)
+  try {
+    await prepareJobInner(job)
+  } finally {
+    activeJobs.delete(job.id)
+  }
+}
+
+async function prepareJobInner(job: Job) {
   const { ctx, elapsed, stop } = jobContext(job, PREP_WORKER)
   const work = workDirFor(job.id)
   if (job.restart) {
@@ -134,6 +155,15 @@ async function prepareJob(job: Job) {
 }
 
 async function encodeJob(job: Job) {
+  activeJobs.add(job.id)
+  try {
+    await encodeJobInner(job)
+  } finally {
+    activeJobs.delete(job.id)
+  }
+}
+
+async function encodeJobInner(job: Job) {
   const { ctx, elapsed, stop } = jobContext(job, ENCODE_WORKER)
   const work = workDirFor(job.id)
   const encWork = path.join(work, `enc-${ENCODE_WORKER}`)
@@ -187,6 +217,9 @@ function sendWake(mac: string, address: string): Promise<void> {
 async function superviseRemote() {
   const stale = requeueStaleJobs(REMOTE_STALE_MS)
   if (stale) console.log(`連絡の無い PC のジョブ ${stale} 件を待ちに戻しました`)
+  // サーバーのジョブも、処理していないのに「処理中」のまま 10 分以上残っていれば待ちに戻す
+  const orphaned = requeueOrphanedServerJobs(activeJobs, 10 * 60_000)
+  if (orphaned.length) console.log(`止まっていたサーバーのジョブを待ちに戻しました: ${orphaned.join(", ")}`)
   if (!WAKE_MAC) return
   const pending = countQueued()
   if (!pending) return
