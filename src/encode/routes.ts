@@ -507,8 +507,17 @@ function fileInfo(file: string | null) {
   return file && fs.existsSync(file) ? { size: fs.statSync(file).size, name: path.basename(file) } : null
 }
 
+// ワーカーを止めておく (encode_settings の worker_paused:<名前> が 1 のとき、新しいジョブ・再生の確認を渡さない)
+function workerPaused(name: string) {
+  return getMarker(`worker_paused:${name}`) > 0
+}
+
 encodeApp.post("/worker/claim", (c) => {
   const name = workerName(c)
+  if (workerPaused(name)) {
+    writeHeartbeat(name, "停止中 (新しいジョブを取らない)")
+    return c.json({ job: null, pending: 0, wakeSentAt: 0, paused: true })
+  }
   writeHeartbeat(name, "待機中")
   const job = claimNextJob("encode", name, loadSettings())
   if (!job) return c.json({ job: null, pending: countQueued() + countRunning("prepare"), wakeSentAt: getMarker("wake_sent_at") })
@@ -593,6 +602,7 @@ encodeApp.post("/worker/jobs/:id{[0-9]+}/finish", async (c) => {
 
 // ===== 再生の確認 (PC のワーカーが Chrome で行う) =====
 encodeApp.post("/worker/playcheck/claim", (c) => {
+  if (workerPaused(workerName(c))) return c.json({ job: null })
   const job = nextPlayCheck()
   if (!job?.result?.outputFile) return c.json({ job: null })
   return c.json({ job: { id: job.id, url: `/encode/media/${encodePathSegments(job.result.outputFile)}`, outputFile: job.result.outputFile, duration: job.prepared?.source.duration ?? 0 } })
