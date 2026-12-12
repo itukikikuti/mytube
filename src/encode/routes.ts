@@ -562,11 +562,7 @@ encodeApp.post("/worker/jobs/:id{[0-9]+}/finish", async (c) => {
   if (body.log) appendLog(job.id, body.log)
   const elapsedMs = job.elapsedMs + (Number(body.elapsedMs) || 0)
   writeHeartbeat(job.worker!, "待機中")
-  if (body.status !== "done" || !body.outcome) {
-    finishJob(job.id, body.status === "canceled" ? "canceled" : "failed", { error: body.error ?? "PC のワーカーで失敗", elapsedMs })
-    if (body.status === "canceled") fs.rmSync(workDirFor(job.id), { recursive: true, force: true })
-    return c.json({ ok: true })
-  }
+  // 確かめ直しの結果 (outcome は無い)
   if (job.kind === "verify" && body.verify) {
     try {
       const said = await completeVerify(job, body.verify, job.worker!, Number(body.elapsedMs) || 0)
@@ -577,6 +573,11 @@ encodeApp.post("/worker/jobs/:id{[0-9]+}/finish", async (c) => {
       finishJob(job.id, "failed", { error: message, elapsedMs })
       return c.json({ error: message }, 500)
     }
+  }
+  if (body.status !== "done" || !body.outcome) {
+    finishJob(job.id, body.status === "canceled" ? "canceled" : "failed", { error: body.error ?? "PC のワーカーで失敗", elapsedMs })
+    if (body.status === "canceled") fs.rmSync(workDirFor(job.id), { recursive: true, force: true })
+    return c.json({ ok: true })
   }
   try {
     const remote = path.join(workDirFor(job.id), "remote-output.mp4")
