@@ -12,7 +12,7 @@ import { runProcess, runVerify } from "./check.js"
 import { completeJob, completeVerify } from "./complete.js"
 import {
   appendLog, claimNextJob, countQueued, countRunning, encodeDb, finishJob, finishPrepare, getMarker, isCancelRequested, listProbes, loadSettings,
-  markRestartHandled, readHeartbeats, requeueJobsOf, requeueOrphanedServerJobs, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
+  markRestartHandled, prepareIsAhead, readHeartbeats, requeueJobsOf, requeueOrphanedServerJobs, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
 } from "./db.js"
 import { checkTools, type JobContext } from "./pipeline.js"
 import { probeMedia } from "./probe.js"
@@ -282,7 +282,8 @@ async function main() {
 
   // 準備とエンコードは別々に回す (準備は読み書きが主で、エンコード中でも PC の分を先に用意できる)
   void loop("準備", async () => {
-    if (countQueued("encode") >= PREPARE_AHEAD) return false
+    // 準備済みが十分あれば待つ。ただし、準備待ちの方が順番が先なら準備する (準備済みの長いジョブに後ろが詰まらないように)
+    if (countQueued("encode") >= PREPARE_AHEAD && !prepareIsAhead()) return false
     const job = claimNextJob("prepare", PREP_WORKER, loadSettings())
     if (!job) return false
     await prepareJob(job)

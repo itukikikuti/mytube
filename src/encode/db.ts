@@ -313,6 +313,14 @@ export function countQueued(phase?: JobPhase): number {
   return (row as { n: number }).n
 }
 
+// 準備待ちの一番古いジョブが、準備済み (エンコード待ち) の一番古いジョブより順番が先か
+export function prepareIsAhead(): boolean {
+  const q = (phase: string) => (encodeDb().prepare("SELECT MIN(created_at) AS t FROM encode_jobs WHERE status = 'queued' AND phase = ?").get(phase) as { t: number | null }).t
+  const p = q("prepare")
+  const e = q("encode")
+  return p !== null && (e === null || p < e)
+}
+
 export function countRunning(phase: JobPhase): number {
   return (encodeDb().prepare("SELECT COUNT(*) AS n FROM encode_jobs WHERE status = 'running' AND phase = ?").get(phase) as { n: number }).n
 }
