@@ -5,10 +5,11 @@
 import type { FrameCheck } from "./repair.js"
 import type { VmafCheck } from "./pipeline.js"
 import type { AvCheck } from "./check.js"
+import type { FrameDiffCheck } from "./framediff.js"
 
 export type PlayCheck = { ok: boolean; at: number; positions: { s: number; ok: boolean; note?: string }[]; error?: string }
 
-export type Verify = { frames?: FrameCheck; vmaf?: VmafCheck; play?: PlayCheck; av?: AvCheck }
+export type Verify = { frames?: FrameCheck; vmaf?: VmafCheck; frameDiff?: FrameDiffCheck; play?: PlayCheck; av?: AvCheck }
 
 export type VerifyStatus = "pass" | "review" | "fail" | "unchecked"
 
@@ -26,9 +27,11 @@ export function verifyStatus(decision: string, verify: Verify | undefined): { st
     else if (!verify.frames.ok) { fail = true; notes.push("フレームが元と違う") }
   }
   if (decision === "encoded") {
-    if (!verify.vmaf) { review = true; notes.push("VMAF なし") }
-    else if (verify.vmaf.status === "fail") { fail = true; notes.push("VMAF 不合格") }
-    else if (verify.vmaf.status === "review") { review = true; notes.push("VMAF 要確認") }
+    // 全コマの壊れの検査 (2026-12-14 から。それより前の結果は全体の VMAF)
+    const c = verify.frameDiff ?? verify.vmaf
+    if (!c) { review = true; notes.push("全コマの検査なし") }
+    else if (c.status === "fail") { fail = true; notes.push("全コマの検査で不合格") }
+    else if (c.status === "review") { review = true; notes.push("全コマの検査で要確認") }
   }
   if (verify.av && !verify.av.ok) { fail = true; notes.push("映像と音声の尺が合わない") }
   if (!verify.play) { review = true; notes.push("再生の確認待ち") }

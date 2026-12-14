@@ -6,6 +6,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { compareFrameDiff, type FrameDiffCheck } from "./framediff.js"
 import { outputFrameRate, packetSummary, decodeErrors, rateValue, type MediaInfo } from "./probe.js"
 import { run, runChecked, type RunOptions } from "./process.js"
 import { audioArgs, audioDecisionForEncode, type Prepared } from "./repair.js"
@@ -38,6 +39,8 @@ export type EncodeOutcome = {
   output?: string
   encodedSize?: number
   vmaf?: VmafCheck
+  // 全コマの壊れの検査 (元と比べる単純な比較)
+  frameDiff?: FrameDiffCheck
   frames?: { source: number; encoded: number }
   durations?: { source: number; encoded: number }
   timings: Record<string, number>
@@ -138,7 +141,8 @@ export async function fullVmaf(distorted: string, reference: string, refMap: str
   return summarizeVmaf(scores, fps)
 }
 
-export async function evaluateAndEncode(base: string, prep: Prepared, settings: EncodeSettings, work: string, ctx: JobContext): Promise<EncodeOutcome> {
+// original: 元の動画 (全コマの壊れの検査は、途中のファイルではなく元と比べる。省くと base)
+export async function evaluateAndEncode(base: string, prep: Prepared, settings: EncodeSettings, work: string, ctx: JobContext, original = base): Promise<EncodeOutcome> {
   const opts: RunOptions = { signal: ctx.signal }
   const info = prep.info
   const v = info.video!
@@ -358,23 +362,25 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
     if (mustEncode) throw new Error(`エンコード結果の検査で問題 (必ずエンコードするものなので元のままにはしない): ${problems.join(" / ")}`)
     return keep(`エンコード結果の検査で問題: ${problems.join(" / ")}`)
   }
-  // ===== 7. 必ず通す検査: 全体の VMAF (元と比べる)。崩れた区間があれば採用しない =====
-  ctx.progress("全体の画質を測っている (VMAF)", 0.96)
-  const tVmaf = Date.now()
-  const vmafCheck = await fullVmaf(muxed, base, `1:${v.index}`, filter, rateValue(rate), work, opts)
-  timings["VMAF"] = sec(Date.now() - tVmaf)
-  ctx.log(`全体の VMAF: 平均 ${vmafCheck.mean.toFixed(2)} / 下位1% ${vmafCheck.p1.toFixed(2)} / 最小 ${vmafCheck.min.toFixed(2)} / 1秒ごとの一番低いところ ${vmafCheck.worst.toFixed(2)} (${vmafCheck.worstAt.toFixed(0)}秒あたり)、${vmafCheck.frames} フレーム → ${vmafCheck.status === "pass" ? "合格" : vmafCheck.status === "review" ? "要確認" : "不合格"}`)
-  if (vmafCheck.status === "fail") {
+  // ===== 7. 必ず通す検査: 全コマの壊れ (元と比べる単純な比較)。壊れたコマが続けば採用しない =====
+  // (全体の VMAF は重いので測らない。VMAF は CRF を決めるサンプルの比較だけに使う)
+  ctx.progress("全コマを元と比べている", 0.96)
+  const tDiff = Date.now()
+  const origInfo = prep.sourceInfo ?? info
+  const frameDiff = await compareFrameDiff(original, `0:${origInfo.video!.index}`, muxed, rateValue(rate), opts)
+  timings["全コマの比較"] = sec(Date.now() - tDiff)
+  ctx.log(frameDiffText(frameDiff))
+  if (frameDiff.status !== "pass") {
     removeQuietly(muxed)
-    const why = `全体の VMAF が基準に届かない (平均 ${vmafCheck.mean.toFixed(1)}、一番低い1秒 ${vmafCheck.worst.toFixed(1)})`
-    if (mustEncode) throw new Error(`エンコード結果の検査で不合格 (必ずエンコードするものなので元のままにはしない): ${why}`)
-    return { ...keep(`エンコード結果の検査で不合格: ${why}`), vmaf: vmafCheck }
+    const why = `全コマの比較で${frameDiff.status === "fail" ? "不合格" : "要確認"} (壊れたコマ ${frameDiff.bad} 枚、続いた最長 ${frameDiff.worstRun} 枚)`
+    if (mustEncode) throw new Error(`エンコード結果の検査で問題 (必ずエンコードするものなので元のままにはしない): ${why}`)
+    return { ...keep(`エンコード結果の検査で問題: ${why}`), frameDiff }
   }
   const encodedSize = fs.statSync(muxed).size
   // 実際の大きさ (音声も含めた全体) で判定する。見込みが外れて元の shrinkRatio 倍を超えたら採用しない (必ずエンコードするものは別)
   if (!mustEncode && encodedSize > sourceSize * settings.shrinkRatio) {
     removeQuietly(muxed)
-    return { ...keep(`エンコード結果が元の ${(encodedSize / sourceSize * 100).toFixed(1)}% (音声込み) で、${(settings.shrinkRatio * 100).toFixed(0)}% を超える`), vmaf: vmafCheck }
+    return { ...keep(`エンコード結果が元の ${(encodedSize / sourceSize * 100).toFixed(1)}% (音声込み) で、${(settings.shrinkRatio * 100).toFixed(0)}% を超える`), frameDiff }
   }
   timings["合計"] = sec(Date.now() - t0)
   const ratio = encodedSize / sourceSize
@@ -386,9 +392,13 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
     decision: "encoded", reason, crf, estimate: best?.estimate, trials: trialList, output: muxed, encodedSize,
     frames: { source: basePackets.video.packets, encoded: outPackets.video.packets },
     durations: { source: srcDuration, encoded: outPackets.video.duration },
-    vmaf: vmafCheck,
+    frameDiff,
     timings,
   }
+}
+
+export function frameDiffText(d: FrameDiffCheck): string {
+  return `全コマの比較 (元と結果、80x45 の白黒): ${d.frames} コマ (元 ${d.sourceFrames})、PSNR 平均 ${d.mean.toFixed(1)} / 下位1% ${d.p1.toFixed(1)} / 最低 ${d.minPsnr.toFixed(1)} dB、壊れたコマ ${d.bad} 枚 (続いた最長 ${d.worstRun} 枚) → ${d.status === "pass" ? "合格" : d.status === "review" ? "要確認" : "不合格"}`
 }
 
 export function summarizeVmaf(scores: number[], fps: number): VmafCheck {

@@ -16,7 +16,7 @@ function gb(bytes: number) {
 
 // 例: MyTube 2026-12-11 / ctts fix + AV1 / CRF 32 / VMAF 94.9 (1% low 91.4) / source H.264 1920x1080 10.8GB / commit c8975b2
 // 見出しは短い英語の技術用語。エンコードしていないものは CRF・VMAF を書かない
-export function metadataLine(result: Pick<JobResult, "decision" | "repairs" | "crf" | "verify">, prep: Prepared, settings?: EncodeSettings, date = new Date()): string {
+export function metadataLine(result: Pick<JobResult, "decision" | "repairs" | "crf" | "verify" | "trials">, prep: Prepared, settings?: EncodeSettings, date = new Date()): string {
   const day = date.toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" })
   const names: Record<string, string> = { ctts: "ctts fix", remux: "remux", audio: "audio Opus" }
   const steps = result.repairs.map((r) => names[r] ?? r)
@@ -33,8 +33,11 @@ export function metadataLine(result: Pick<JobResult, "decision" | "repairs" | "c
   const parts = [`MyTube ${day}`, steps.join(" + ") || "copy"]
   if (encoded) {
     if (result.crf !== undefined) parts.push(`CRF ${result.crf}`)
+    // VMAF は CRF を決めたときのサンプルの値 (全体の VMAF は測らない)。前に全体を測った結果はその値
     const v = result.verify?.vmaf
+    const sample = result.trials?.find((t) => t.crf === result.crf)
     if (v) parts.push(`VMAF ${v.mean.toFixed(1)} (1% low ${v.p1.toFixed(1)})`)
+    else if (sample) parts.push(`VMAF ${sample.vmaf.toFixed(1)} (sample)`)
   }
   const s = prep.source
   parts.push(`source ${CODEC_NAMES[s.codec] ?? s.codec} ${s.width}x${s.height} ${gb(prep.sourceSize)}`)
@@ -42,9 +45,10 @@ export function metadataLine(result: Pick<JobResult, "decision" | "repairs" | "c
   return parts.join(" / ")
 }
 
+// 各ストリームのパケットの中身のハッシュ (と、コーデックの設定 extradata)。時間の単位 (#tb) は入れ物を作り直すと変わることがあるので比べない
 async function streamHash(file: string, opts: RunOptions): Promise<string> {
   const { stdout } = await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-i", file, "-map", "0", "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"], opts)
-  return stdout.trim()
+  return stdout.split("\n").map((l) => l.trim()).filter((l) => l && (!l.startsWith("#") || l.startsWith("#extradata"))).join("\n")
 }
 
 // input に line を書き込んだものを output に作る (input はそのまま)。映像・音声のパケットが同じでなければ例外

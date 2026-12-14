@@ -3,8 +3,10 @@
 // - すでにある結果の確かめ直し: 元の動画と比べる (直したもの = フレームの比較、AV1 = 全体の VMAF、全部 = 映像と音声の尺)
 import fs from "node:fs"
 import path from "node:path"
-import { evaluateAndEncode, fullVmaf, outputShape, type EncodeOutcome, type JobContext, type VmafCheck } from "./pipeline.js"
+import { compareFrameDiff, type FrameDiffCheck } from "./framediff.js"
+import { evaluateAndEncode, frameDiffText, type EncodeOutcome, type JobContext, type VmafCheck } from "./pipeline.js"
 import { packetSummary, rateValue } from "./probe.js"
+import { outputShape } from "./pipeline.js"
 import type { RunOptions } from "./process.js"
 import { compareFrames, timesUnusable, type FrameCheck, type Prepared } from "./repair.js"
 import type { EncodeSettings } from "./settings.js"
@@ -50,20 +52,20 @@ export async function runProcess(original: string, base: string | null, prep: Pr
     }
     ctx.log(`フレームの比較 (元と直したもの): 元 ${check.source} 枚 / ${check.output} 枚、元にあって無い ${check.missing} 枚 (許すのは ${check.allowedMissing})、増えた ${check.extra} 枚 (許すのは ${check.allowedExtra}) → ${check.ok ? "合格" : "不合格"}`)
     if (check.ok) {
-      const outcome = await evaluateAndEncode(base, prep, settings, path.join(work, "enc"), ctx)
+      const outcome = await evaluateAndEncode(base, prep, settings, path.join(work, "enc"), ctx, original)
       return { ...outcome, frameCheck: check }
     }
     const why = `直したもののフレームが元と違う (元にあって無い ${check.missing} 枚、増えた ${check.extra} 枚)`
     const p2 = fallbackToSource(prep, why)
     ctx.log(`${why}。直したものは使わず、元からエンコードし直す`)
-    const outcome = await evaluateAndEncode(original, p2, settings, path.join(work, "enc2"), ctx)
+    const outcome = await evaluateAndEncode(original, p2, settings, path.join(work, "enc2"), ctx, original)
     return { ...outcome, frameCheck: check, fallback: { mustEncode: p2.mustEncode!, byOrder: p2.byOrder } }
   }
-  return evaluateAndEncode(original, prep, settings, path.join(work, "enc"), ctx)
+  return evaluateAndEncode(original, prep, settings, path.join(work, "enc"), ctx, original)
 }
 
 // すでにある結果の確かめ直し (元の動画と比べる)
-export type VerifyOutcome = { status: "pass" | "review" | "fail"; notes: string[]; frames?: FrameCheck; vmaf?: VmafCheck; av?: AvCheck }
+export type VerifyOutcome = { status: "pass" | "review" | "fail"; notes: string[]; frames?: FrameCheck; vmaf?: VmafCheck; frameDiff?: FrameDiffCheck; av?: AvCheck }
 
 export async function runVerify(
   original: string, base: string | null, output: string, prep: Prepared, decision: "encoded" | "repaired", oldNotes: string[], settings: EncodeSettings, work: string, ctx: JobContext,
@@ -85,29 +87,13 @@ export async function runVerify(
     ctx.log(`フレームの比較 (元と結果): 元 ${out.frames.source} 枚 / 結果 ${out.frames.output} 枚、元にあって無い ${out.frames.missing} 枚 (許すのは ${out.frames.allowedMissing})、増えた ${out.frames.extra} 枚 (許すのは ${out.frames.allowedExtra}) → ${out.frames.ok ? "合格" : "不合格"}`)
     if (!out.frames.ok) { worse("fail"); notes.push("結果のフレームが元と違う") }
   } else {
-    // AV1: 比べる基準は元の動画 (時刻を作り直したものから作った結果は、作り直したもの (元とフレームが全部同じと確かめたもの) を基準にする)
-    let reference = original
-    let refInfo = prep.sourceInfo ?? prep.info
-    let byOrder = prep.base === "source" ? prep.byOrder : timesUnusable(prep.timestampProblem)
-    if (prep.base === "repaired" && base) {
-      ctx.progress("基準 (直したもの) を元と全部比べている", 0.05)
-      const check = await checkBaseFrames(original, base, prep, opts)
-      out.frames = check
-      ctx.log(`フレームの比較 (元と基準): 元 ${check.source} 枚 / ${check.output} 枚、元にあって無い ${check.missing} 枚、増えた ${check.extra} 枚 → ${check.ok ? "合格" : "不合格"}`)
-      if (check.ok) {
-        reference = base
-        refInfo = prep.info
-        byOrder = false
-      } else {
-        notes.push("基準を元と同じに作り直せない (元と直接比べる)")
-      }
-    }
-    const shape = outputShape(refInfo, settings, byOrder)
-    ctx.progress("全体の画質を測っている (VMAF)", 0.4)
-    out.vmaf = await fullVmaf(output, reference, `1:${refInfo.video!.index}`, shape.filter, rateValue(shape.rate), work, opts)
-    ctx.log(`全体の VMAF (元と結果): 平均 ${out.vmaf.mean.toFixed(2)} / 下位1% ${out.vmaf.p1.toFixed(2)} / 最小 ${out.vmaf.min.toFixed(2)} / 一番低い1秒 ${out.vmaf.worst.toFixed(2)} (${out.vmaf.worstAt.toFixed(0)}秒あたり) → ${out.vmaf.status}`)
-    worse(out.vmaf.status)
-    if (out.vmaf.status !== "pass") notes.push(`VMAF ${out.vmaf.status === "fail" ? "不合格" : "要確認"}`)
+    // AV1: 全コマの壊れの検査 (元の動画と比べる単純な比較。全体の VMAF は重いので測らない)
+    const fps = rateValue(outputShape(prep.sourceInfo ?? prep.info, settings, false).rate)
+    ctx.progress("全コマを元と比べている", 0.3)
+    out.frameDiff = await compareFrameDiff(original, `0:${(prep.sourceInfo ?? prep.info).video!.index}`, output, fps, opts)
+    ctx.log(frameDiffText(out.frameDiff))
+    worse(out.frameDiff.status)
+    if (out.frameDiff.status !== "pass") notes.push(`全コマの比較で${out.frameDiff.status === "fail" ? "不合格" : "要確認"}`)
   }
   ctx.progress("映像と音声の尺を確かめている", 0.95)
   out.av = await checkAv(original, output, opts)

@@ -34,9 +34,9 @@ export async function completeJob(job: Job, outcome: Omit<ProcessOutcome, "outpu
     repairs: prep.repairs, mustEncode: prep.mustEncode, sourceSize: prep.sourceSize, crf: outcome.crf, estimate: outcome.estimate,
     trials: outcome.trials, worker, timings: outcome.timings, prepNotes: prep.notes,
     // 必ず通す検査の記録 (再生の確認はあとで PC が行う)
-    verify: { frames: outcome.frameCheck ?? prep.frameCheck, vmaf: outcome.vmaf },
+    verify: { frames: outcome.frameCheck ?? prep.frameCheck, vmaf: outcome.vmaf, frameDiff: outcome.frameDiff },
   }
-  const stamped = async (file: string, r: Pick<JobResult, "decision" | "repairs" | "crf" | "verify">) => {
+  const stamped = async (file: string, r: Pick<JobResult, "decision" | "repairs" | "crf" | "verify" | "trials">) => {
     const line = metadataLine(r, prep, job.settings ?? undefined)
     const out = path.join(work, "stamped.mp4")
     await writeMetadata(file, out, line)
@@ -69,7 +69,7 @@ export async function completeVerify(job: Job, v: VerifyOutcome, worker: string,
   const old = job.result
   if (!old?.outputFile) throw new Error("確かめる結果がありません")
   const work = workDirFor(job.id)
-  const verify = { ...old.verify, frames: v.frames ?? old.verify?.frames, vmaf: v.vmaf ?? old.verify?.vmaf, av: v.av }
+  const verify = { ...old.verify, frames: v.frames ?? old.verify?.frames, vmaf: v.vmaf ?? old.verify?.vmaf, frameDiff: v.frameDiff ?? old.verify?.frameDiff, av: v.av }
   if (v.status === "pass") {
     const nasFile = mediaPath(old.outputFile)
     if (!nasFile) throw new Error(`結果のパスが不正: ${old.outputFile}`)
