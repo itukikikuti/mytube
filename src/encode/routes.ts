@@ -373,7 +373,7 @@ function detailRows(job: Job): string {
     rows.push(["検査", [
       `<strong class="encode-verify" data-verify="${v.status}">${VERIFY_LABELS[v.status]}</strong>${v.notes.length ? ` (${escapeHtml(v.notes.join(" / "))})` : ""}`,
       vf ? `フレームの比較: 元 ${vf.source} 枚 / 結果 ${vf.output} 枚、元にあって無い ${vf.missing} 枚、増えた ${vf.extra} 枚 → ${vf.ok ? "合格" : "不合格"}` : "",
-      r.verify?.frameDiff ? `全コマの比較 (元と結果): ${r.verify.frameDiff.frames} コマ、PSNR 平均 ${r.verify.frameDiff.mean.toFixed(1)} / 最低 ${r.verify.frameDiff.minPsnr.toFixed(1)} dB、壊れたコマ ${r.verify.frameDiff.bad} 枚 → ${VERIFY_LABELS[r.verify.frameDiff.status]}` : "",
+      r.verify?.frameDiff ? `全コマの比較 (元と結果、${r.verify.frameDiff.size ?? "80x45"}): ${r.verify.frameDiff.frames} コマ、PSNR 平均 ${r.verify.frameDiff.mean.toFixed(1)} / 最低 ${r.verify.frameDiff.minPsnr.toFixed(1)} dB${r.verify.frameDiff.cellMin !== undefined ? `、8x4 のマスの一番悪いところ 最低 ${r.verify.frameDiff.cellMin.toFixed(1)} dB` : ""}、壊れたコマ ${r.verify.frameDiff.bad} 枚 → ${VERIFY_LABELS[r.verify.frameDiff.status]}` : "",
       vm ? `全体の VMAF: 平均 ${vm.mean.toFixed(2)} / 下位1% ${vm.p1.toFixed(2)} / 最小 ${vm.min.toFixed(2)} / 一番低い1秒 ${vm.worst.toFixed(2)} (${formatDuration(vm.worstAt)}) → ${VERIFY_LABELS[vm.status]}` : "",
       vp ? `再生 (Chrome): ${vp.ok ? "合格" : "不合格"} ${vp.positions.map((p) => `${formatDuration(p.s)}${p.ok ? "○" : "×"}`).join(" ")}${vp.error ? ` ${escapeHtml(vp.error)}` : ""}` : "",
       r.rejectedFile ? `不合格のため結果を ${escapeHtml(r.rejectedFile)} に移した (採用しない)` : "",

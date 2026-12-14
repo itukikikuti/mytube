@@ -3,7 +3,7 @@
 // - すでにある結果の確かめ直し: 元の動画と比べる (直したもの = フレームの比較、AV1 = 全体の VMAF、全部 = 映像と音声の尺)
 import fs from "node:fs"
 import path from "node:path"
-import { compareFrameDiff, type FrameDiffCheck } from "./framediff.js"
+import { compareFrameDiff, compareSize, type FrameDiffCheck } from "./framediff.js"
 import { evaluateAndEncode, frameDiffText, type EncodeOutcome, type JobContext, type VmafCheck } from "./pipeline.js"
 import { packetSummary, rateValue } from "./probe.js"
 import { outputShape } from "./pipeline.js"
@@ -90,7 +90,8 @@ export async function runVerify(
     // AV1: 全コマの壊れの検査 (元の動画と比べる単純な比較。全体の VMAF は重いので測らない)
     const fps = rateValue(outputShape(prep.sourceInfo ?? prep.info, settings, false).rate)
     ctx.progress("全コマを元と比べている", 0.3)
-    out.frameDiff = await compareFrameDiff(original, `0:${(prep.sourceInfo ?? prep.info).video!.index}`, output, fps, opts)
+    const srcVideo = (prep.sourceInfo ?? prep.info).video!
+    out.frameDiff = await compareFrameDiff(original, `0:${srcVideo.index}`, output, fps, opts, compareSize(srcVideo), srcVideo.avgFps || fps)
     ctx.log(frameDiffText(out.frameDiff))
     worse(out.frameDiff.status)
     if (out.frameDiff.status !== "pass") notes.push(`全コマの比較で${out.frameDiff.status === "fail" ? "不合格" : "要確認"}`)

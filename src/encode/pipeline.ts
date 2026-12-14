@@ -6,7 +6,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { compareFrameDiff, type FrameDiffCheck } from "./framediff.js"
+import { compareFrameDiff, compareSize, type FrameDiffCheck } from "./framediff.js"
 import { outputFrameRate, packetSummary, decodeErrors, rateValue, type MediaInfo } from "./probe.js"
 import { run, runChecked, type RunOptions } from "./process.js"
 import { audioArgs, audioDecisionForEncode, type Prepared } from "./repair.js"
@@ -367,7 +367,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   ctx.progress("全コマを元と比べている", 0.96)
   const tDiff = Date.now()
   const origInfo = prep.sourceInfo ?? info
-  const frameDiff = await compareFrameDiff(original, `0:${origInfo.video!.index}`, muxed, rateValue(rate), opts)
+  const frameDiff = await compareFrameDiff(original, `0:${origInfo.video!.index}`, muxed, rateValue(rate), opts, compareSize(origInfo.video!), origInfo.video!.avgFps || rateValue(rate))
   timings["全コマの比較"] = sec(Date.now() - tDiff)
   ctx.log(frameDiffText(frameDiff))
   if (frameDiff.status !== "pass") {
@@ -398,7 +398,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
 }
 
 export function frameDiffText(d: FrameDiffCheck): string {
-  return `全コマの比較 (元と結果、80x45 の白黒): ${d.frames} コマ (元 ${d.sourceFrames})、PSNR 平均 ${d.mean.toFixed(1)} / 下位1% ${d.p1.toFixed(1)} / 最低 ${d.minPsnr.toFixed(1)} dB、壊れたコマ ${d.bad} 枚 (続いた最長 ${d.worstRun} 枚) → ${d.status === "pass" ? "合格" : d.status === "review" ? "要確認" : "不合格"}`
+  return `全コマの比較 (元と結果、${d.size} の白黒): ${d.frames} コマ (元 ${d.sourceFrames})、PSNR 平均 ${d.mean.toFixed(1)} / 下位1% ${d.p1.toFixed(1)} / 最低 ${d.minPsnr.toFixed(1)} dB、8x4 のマスの一番悪いところ 平均 ${d.cellMean.toFixed(1)} / 下位1% ${d.cellP1.toFixed(1)} / 最低 ${d.cellMin.toFixed(1)} dB (${d.cellMinAt.toFixed(1)}秒)、壊れたコマ ${d.bad} 枚 (続いた最長 ${d.worstRun} 枚) → ${d.status === "pass" ? "合格" : d.status === "review" ? "要確認" : "不合格"}`
 }
 
 export function summarizeVmaf(scores: number[], fps: number): VmafCheck {
