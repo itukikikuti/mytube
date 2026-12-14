@@ -294,6 +294,35 @@ async function canSleep(): Promise<string | null> {
   return null
 }
 
+// 使ってよい期限を過ぎた (サーバーが stop を返した): 起動時のタスク (ワーカー・省電力の制限を外すもの) を無効にして終わる
+// 期限から 1 時間以内なら、ほかの iris のセッション (SSH) や人が使っていないのを待って休止する (それより後に起動されたときは休止しない)
+const STOP_TASKS = ["MyTubeEncoder", "MyTubeEncoderNoThrottle"]
+const SLEEP_AFTER_DEADLINE_MS = 60 * 60_000
+
+async function stopForDeadline(stopAt: number) {
+  console.log(`${timestamp()} 使ってよい期限 (${new Date(stopAt).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", hour12: false })}) を過ぎたので止まります`)
+  const script = [
+    "$ErrorActionPreference='SilentlyContinue'",
+    ...STOP_TASKS.map((t) => `Disable-ScheduledTask -TaskName ${t} | Out-Null`),
+    "Stop-ScheduledTask -TaskName MyTubeEncoderNoThrottle",
+    `Get-CimInstance Win32_Process | ? { $_.ProcessId -ne ${process.pid} -and $_.CommandLine -match 'nothrottle' } | Invoke-CimMethod -MethodName Terminate | Out-Null`,
+    `(Get-ScheduledTask -TaskName ${STOP_TASKS.join(",")} | % { $_.TaskName + '=' + $_.State }) -join ' '`,
+  ].join("; ")
+  const r = await run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script]).catch((err) => ({ stdout: `失敗 ${err instanceof Error ? err.message : err}` }))
+  console.log(`${timestamp()} 起動時のタスクを無効にした: ${r.stdout.trim()}`)
+  while (Date.now() - stopAt < SLEEP_AFTER_DEADLINE_MS) {
+    const reason = await canSleep().catch((err) => `確認に失敗 (${err instanceof Error ? err.message : err})`)
+    if (!reason) {
+      console.log(`${timestamp()} 休止します`)
+      spawn("shutdown", ["/h"], { detached: true, stdio: "ignore", windowsHide: true }).unref()
+      break
+    }
+    console.log(`${timestamp()} まだ休止しない: ${reason}`)
+    await new Promise((resolve) => setTimeout(resolve, 5 * 60_000))
+  }
+  process.exit(0)
+}
+
 async function main() {
   // 優先度は BelowNormal (ユーザーのアプリ (Normal) より低いが、Idle のように止まりきらない)。子の ffmpeg も同じ優先度になる
   try {
@@ -306,8 +335,9 @@ async function main() {
   for (;;) {
     let pending = 0
     try {
-      const r = await postJson<{ job: ClaimedJob | null; pending: number; wakeSentAt?: number }>("/claim", { host: os.hostname() })
+      const r = await postJson<{ job: ClaimedJob | null; pending: number; wakeSentAt?: number; stop?: boolean; stopAt?: number }>("/claim", { host: os.hostname() })
       if (r.status !== 200) throw new Error(`claim ${r.status}`)
+      if (r.data?.stop) await stopForDeadline(r.data.stopAt ?? 0)
       if (r.data?.job) {
         idleSince = null
         worked = true

@@ -458,3 +458,27 @@ export function getMarker(key: string): number {
 export function setMarker(key: string, value: number): void {
   setValue(key, String(value))
 }
+
+// ワーカーを使ってよい期限 (encode_settings の worker_until:<名前>、ミリ秒。0 なら期限なし)
+export function workerDeadline(name: string): number {
+  return getMarker(`worker_until:${name}`)
+}
+
+export function pastDeadline(name: string, now = Date.now()): boolean {
+  const until = workerDeadline(name)
+  return until > 0 && now >= until
+}
+
+// 自動で起こさない印 (wake_sent_at をずっと先にする)
+export const NEVER_WAKE = 4102444800000
+
+// 期限を過ぎたワーカーを止める: 新しいジョブを渡さない・処理中のジョブを待ちに戻す・自動で起こさない (1回だけ)
+export function enforceDeadline(name: string, now = Date.now()): number | null {
+  const until = workerDeadline(name)
+  if (!(until > 0 && now >= until) || getMarker(`worker_until_done:${name}`) >= until) return null
+  setMarker(`worker_paused:${name}`, 1)
+  setMarker("wake_sent_at", NEVER_WAKE)
+  const requeued = requeueJobsOf(name)
+  setMarker(`worker_until_done:${name}`, until)
+  return requeued
+}

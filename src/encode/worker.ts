@@ -12,7 +12,7 @@ import { runProcess, runVerify } from "./check.js"
 import { completeJob, completeVerify } from "./complete.js"
 import {
   appendLog, claimNextJob, countQueued, countRunning, encodeDb, finishJob, finishPrepare, getMarker, isCancelRequested, listProbes, loadSettings,
-  markRestartHandled, prepareIsAhead, readHeartbeats, requeueJobsOf, requeueOrphanedServerJobs, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
+  enforceDeadline, markRestartHandled, pastDeadline, prepareIsAhead, readHeartbeats, requeueJobsOf, requeueOrphanedServerJobs, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
 } from "./db.js"
 import { checkTools, type JobContext } from "./pipeline.js"
 import { probeMedia } from "./probe.js"
@@ -220,7 +220,11 @@ async function superviseRemote() {
   // サーバーのジョブも、処理していないのに「処理中」のまま 10 分以上残っていれば待ちに戻す
   const orphaned = requeueOrphanedServerJobs(activeJobs, 10 * 60_000)
   if (orphaned.length) console.log(`止まっていたサーバーのジョブを待ちに戻しました: ${orphaned.join(", ")}`)
+  // PC を使ってよい期限を過ぎたら止める (ジョブを渡さない・処理中のジョブを待ちに戻す・自動で起こさない)
+  const requeued = enforceDeadline(REMOTE_WORKER)
+  if (requeued !== null) console.log(`${REMOTE_WORKER} を使ってよい期限を過ぎたので止めました (処理中だったジョブ ${requeued} 件を待ちに戻した。自動で起こすのもやめた)`)
   if (!WAKE_MAC) return
+  if (getMarker(`worker_paused:${REMOTE_WORKER}`) > 0 || pastDeadline(REMOTE_WORKER)) return
   const pending = countQueued()
   if (!pending) return
   const beat = readHeartbeats().find((b) => b.name === REMOTE_WORKER)

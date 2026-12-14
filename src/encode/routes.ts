@@ -7,7 +7,7 @@ import { serveStatic } from "@hono/node-server/serve-static"
 import { completeJob, completeVerify, repairText } from "./complete.js"
 import type { VerifyOutcome } from "./check.js"
 import {
-  appendLog, cancelAllQueued, claimNextJob, countQueued, countRunning, enqueueJob, enqueueNewJobs, finishJob, getJob, getMarker, listJobs, listProbes,
+  appendLog, cancelAllQueued, pastDeadline, workerDeadline, claimNextJob, countQueued, countRunning, enqueueJob, enqueueNewJobs, finishJob, getJob, getMarker, listJobs, listProbes,
   loadSettings, readHeartbeats, requestCancel, retryJob, saveSettings, updateProgress, writeHeartbeat, type Job, type ProbeRow,
   nextPlayCheck, savePlayCheck,
 } from "./db.js"
@@ -509,15 +509,18 @@ function fileInfo(file: string | null) {
 }
 
 // ワーカーを止めておく (encode_settings の worker_paused:<名前> が 1 のとき、新しいジョブ・再生の確認を渡さない)
+// worker_until:<名前> (使ってよい期限) を過ぎたときも止める
 function workerPaused(name: string) {
-  return getMarker(`worker_paused:${name}`) > 0
+  return getMarker(`worker_paused:${name}`) > 0 || pastDeadline(name)
 }
 
 encodeApp.post("/worker/claim", (c) => {
   const name = workerName(c)
   if (workerPaused(name)) {
-    writeHeartbeat(name, "停止中 (新しいジョブを取らない)")
-    return c.json({ job: null, pending: 0, wakeSentAt: 0, paused: true })
+    // 期限を過ぎたときは、PC のワーカーに止まるように伝える (stop、stopAt = 期限)
+    const deadline = pastDeadline(name) ? workerDeadline(name) : 0
+    writeHeartbeat(name, deadline ? "期限を過ぎたので停止" : "停止中 (新しいジョブを取らない)")
+    return c.json({ job: null, pending: 0, wakeSentAt: 0, paused: true, stop: deadline > 0, stopAt: deadline })
   }
   writeHeartbeat(name, "待機中")
   const job = claimNextJob("encode", name, loadSettings())
