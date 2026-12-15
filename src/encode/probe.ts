@@ -191,6 +191,17 @@ export async function decodeErrors(file: string, options: RunOptions = {}, strea
 // r_frame_rate が平均と合っていればそれを、合わなければ (可変フレームレート・時刻が壊れている) 平均に近い一般的な値を使う
 const COMMON_RATES = ["24000/1001", "24", "25", "30000/1001", "30", "48", "50", "60000/1001", "60", "120"]
 
+// 時刻が壊れていてデコードした順番から時刻を付け直すときの割合: 実際のコマ数 ÷ 尺 (音声があれば音声の尺に合わせる)
+// 決まった値 (outputFrameRate) と 0.1% 以内なら決まった値をそのまま使う (ふつうの動画は今までと同じ)
+export function orderFrameRate(info: MediaInfo): string {
+  const common = outputFrameRate(info)
+  const v = info.video!
+  const duration = info.audios[0]?.duration || info.duration
+  if (!(v.frames > 0 && duration > 0)) return common
+  const actual = v.frames / duration
+  return Math.abs(actual - parseRate(common)) <= 0.001 * parseRate(common) ? common : actual.toFixed(6)
+}
+
 export function outputFrameRate(info: MediaInfo): string {
   const v = info.video!
   const avg = v.avgFps || v.fps || 30

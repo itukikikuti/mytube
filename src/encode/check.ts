@@ -5,7 +5,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { compareFrameDiff, compareSize, type FrameDiffCheck } from "./framediff.js"
 import { evaluateAndEncode, frameDiffText, type EncodeOutcome, type JobContext, type VmafCheck } from "./pipeline.js"
-import { outputFrameRate, packetSummary, rateValue } from "./probe.js"
+import { orderFrameRate, packetSummary, rateValue } from "./probe.js"
 import { outputShape } from "./pipeline.js"
 import type { RunOptions } from "./process.js"
 import { compareFrames, timesUnusable, type FrameCheck, type Prepared } from "./repair.js"
@@ -91,7 +91,7 @@ export async function runVerify(
     const fps = rateValue(outputShape(prep.sourceInfo ?? prep.info, settings, false).rate)
     ctx.progress("全コマを元と比べている", 0.3)
     const srcVideo = (prep.sourceInfo ?? prep.info).video!
-    out.frameDiff = await compareFrameDiff(original, `0:${srcVideo.index}`, output, fps, opts, compareSize(srcVideo), { sourceFps: srcVideo.avgFps || fps, byOrder: prep.byOrder, orderRate: rateValue(outputFrameRate(prep.sourceInfo ?? prep.info)) })
+    out.frameDiff = await compareFrameDiff(original, `0:${srcVideo.index}`, output, fps, opts, compareSize(srcVideo), { sourceFps: srcVideo.avgFps || fps, byOrder: prep.byOrder, orderRate: rateValue(orderFrameRate(prep.sourceInfo ?? prep.info)) })
     ctx.log(frameDiffText(out.frameDiff))
     worse(out.frameDiff.status)
     if (out.frameDiff.status !== "pass") notes.push(`全コマの比較で${out.frameDiff.status === "fail" ? "不合格" : "要確認"}`)

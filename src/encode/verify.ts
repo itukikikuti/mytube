@@ -22,7 +22,9 @@ export function verifyStatus(decision: string, verify: Verify | undefined): { st
   if (!verify) return { status: "unchecked", notes: ["検査の記録なし (検査を強くする前の結果)"] }
   let fail = false
   let review = false
-  if (decision === "repaired" || verify.frames) {
+  // フレームの比較は、直しただけの結果を置いたときだけ見る
+  // (AV1 の結果に残っている frames は、途中のファイル (直したもの) の比較の記録で、使わなかったものもある。AV1 の結果は全コマの検査で見る)
+  if (decision === "repaired") {
     if (!verify.frames) { review = true; notes.push("フレームの比較なし") }
     else if (!verify.frames.ok) { fail = true; notes.push("フレームが元と違う") }
   }

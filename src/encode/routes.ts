@@ -75,7 +75,9 @@ function resultSummary(job: Job): string {
   const parts: string[] = []
   const cls = r.decision === "original" ? "encode-decision-original" : "encode-decision-encoded"
   const v = verifyStatus(r.decision, r.verify)
-  if (r.rejectedFile) v.status = "fail"
+  // やり直し待ち・やり直し中 (前の結果を _rejected/ に移した) は不合格と出す。終わったジョブは結果の検査で決める
+  // (終わったジョブの rejectedFile は、採用しなかったエンコード結果を移した記録のこともある)
+  if (r.rejectedFile && job.status !== "done") v.status = "fail"
   parts.push(`<span class="encode-verify" data-verify="${v.status}" title="${escapeHtml(v.notes.join(" / "))}">${VERIFY_LABELS[v.status]}</span>`)
   parts.push(`<span class="${cls}">${escapeHtml(methodText(job))}</span>`)
   if (r.outputSize) parts.push(`<span>${formatSize(r.sourceSize)} → <strong>${formatSize(r.outputSize)}</strong> (${percentOf(r.sourceSize, r.outputSize)})</span>`)
@@ -372,7 +374,7 @@ function detailRows(job: Job): string {
     const vp = r.verify?.play
     rows.push(["検査", [
       `<strong class="encode-verify" data-verify="${v.status}">${VERIFY_LABELS[v.status]}</strong>${v.notes.length ? ` (${escapeHtml(v.notes.join(" / "))})` : ""}`,
-      vf ? `フレームの比較: 元 ${vf.source} 枚 / 結果 ${vf.output} 枚、元にあって無い ${vf.missing} 枚、増えた ${vf.extra} 枚 → ${vf.ok ? "合格" : "不合格"}` : "",
+      vf ? `フレームの比較${r.decision === "repaired" ? "" : " (途中の直したもの。AV1 の結果の合否には使わない)"}: 元 ${vf.source} 枚 / ${r.decision === "repaired" ? "結果" : "直したもの"} ${vf.output} 枚、元にあって無い ${vf.missing} 枚、増えた ${vf.extra} 枚 → ${vf.ok ? "合格" : "合わない"}` : "",
       r.verify?.frameDiff ? `全コマの比較 (元と結果、${r.verify.frameDiff.size ?? "80x45"}): ${r.verify.frameDiff.frames} コマ、PSNR 平均 ${r.verify.frameDiff.mean.toFixed(1)} / 最低 ${r.verify.frameDiff.minPsnr.toFixed(1)} dB${r.verify.frameDiff.cellMin !== undefined ? `、8x4 のマスの一番悪いところ 最低 ${r.verify.frameDiff.cellMin.toFixed(1)} dB` : ""}、壊れたコマ ${r.verify.frameDiff.bad} 枚 → ${VERIFY_LABELS[r.verify.frameDiff.status]}` : "",
       vm ? `全体の VMAF: 平均 ${vm.mean.toFixed(2)} / 下位1% ${vm.p1.toFixed(2)} / 最小 ${vm.min.toFixed(2)} / 一番低い1秒 ${vm.worst.toFixed(2)} (${formatDuration(vm.worstAt)}) → ${VERIFY_LABELS[vm.status]}` : "",
       vp ? `再生 (Chrome): ${vp.ok ? "合格" : "不合格"} ${vp.positions.map((p) => `${formatDuration(p.s)}${p.ok ? "○" : "×"}`).join(" ")}${vp.error ? ` ${escapeHtml(vp.error)}` : ""}` : "",

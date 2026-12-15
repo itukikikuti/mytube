@@ -7,7 +7,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { compareFrameDiff, compareSize, type FrameDiffCheck } from "./framediff.js"
-import { outputFrameRate, packetSummary, decodeErrors, rateValue, type MediaInfo } from "./probe.js"
+import { orderFrameRate, outputFrameRate, packetSummary, decodeErrors, rateValue, type MediaInfo } from "./probe.js"
 import { run, runChecked, type RunOptions } from "./process.js"
 import { audioArgs, audioDecisionForEncode, type Prepared } from "./repair.js"
 import type { EncodeSettings } from "./settings.js"
@@ -124,12 +124,13 @@ function aggregateMean(values: number[]): number {
 }
 
 // 出力の形: 時刻は一定間隔 (rate) に作り直し、短辺・fps に上限。filter は元 (直したもの) から出力と同じ絵を作るフィルタ
-// 時刻が壊れていて直せなかったとき (byOrder) は、元の時刻を使わずデコードした順番から付け直す
+// 時刻が壊れていて直せなかったとき (byOrder) は、元の時刻を使わずデコードした順番から、実際の割合 (コマ数 ÷ 尺) で付け直し、
+// そのあと fps で決まった値にそろえる (元が 30.065 コマ/秒なら、30 にそろえるときに余分なコマを均等に落とす。映像と音声の尺が合う)
 export function outputShape(info: MediaInfo, settings: EncodeSettings, byOrder: boolean): { rate: string; size: { w: number; h: number } | null; filter: string } {
   const v = info.video!
   const rate = cappedRate(outputFrameRate(info), settings.maxFps)
   const size = scaledSize(v.width, v.height, settings.maxShortSide)
-  const reorder = byOrder ? `setpts=${v.startTime.toFixed(6)}/TB+N/(${outputFrameRate(info)})/TB` : ""
+  const reorder = byOrder ? `setpts=${v.startTime.toFixed(6)}/TB+N/(${orderFrameRate(info)})/TB` : ""
   const filter = [reorder, `fps=${rate}`, size ? `scale=${size.w}:${size.h}:flags=lanczos` : ""].filter(Boolean).join(",")
   return { rate, size, filter }
 }
@@ -172,6 +173,9 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   const sample = path.join(work, "sample.mkv")
   const sampleFormat = "yuv420p10le"
   const vmap = `0:${v.index}`
+  // デコードした順番から付け直すときは、途中で絵の情報 (色など) が変わってもフィルターを作り直さない
+  // (作り直すと順番の番号 N が 0 に戻り、時刻が重なる。つなぎ目で色の情報が変わる動画がある)
+  const keepFilter = prep.byOrder ? ["-reinit_filter", "0"] : []
   if (whole || prep.byOrder) {
     // 短い動画は全編、時刻が壊れたものは途中から読めないので全編を読んで区間を選ぶ
     const count = Math.max(1, Math.round(settings.sampleSeconds / SEGMENT_SECONDS))
@@ -181,7 +185,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
       ranges.push(`between(t,${start.toFixed(3)},${(start + SEGMENT_SECONDS).toFixed(3)})`)
     }
     const select = whole ? "" : `,select='${ranges.join("+")}',setpts=N/FRAME_RATE/TB`
-    await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-y", "-noautorotate", "-i", base, "-map", vmap, "-an", "-sn", "-dn",
+    await runChecked("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-y", ...keepFilter, "-noautorotate", "-i", base, "-map", vmap, "-an", "-sn", "-dn",
       "-vf", `${filter}${select},format=${sampleFormat}`, "-c:v", "ffv1", "-threads", String(threads), sample], opts)
   } else {
     // 区間ごとに直前のキーフレームから読む (全編はデコードしない)
@@ -300,7 +304,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   let exceeded = 0
   try {
     await runChecked("ffmpeg", [
-      "-hide_banner", "-nostdin", "-v", "error", "-y", "-progress", "pipe:1", "-noautorotate", "-i", base,
+      "-hide_banner", "-nostdin", "-v", "error", "-y", "-progress", "pipe:1", ...keepFilter, "-noautorotate", "-i", base,
       "-map", vmap, "-an", "-sn", "-dn", "-vf", filter, "-fps_mode", "passthrough", ...svt(crf, maxKbps), videoFile,
     ], {
       signal: limiter.signal,
@@ -344,7 +348,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   ctx.progress("変換結果を検査中", 0.94)
   const tVerify = Date.now()
   const [basePackets, outPackets, outErrors] = await Promise.all([packetSummary(base, opts), packetSummary(muxed, opts), decodeErrors(muxed, opts)])
-  const srcDuration = prep.byOrder ? basePackets.video.packets / rateValue(outputFrameRate(info)) : basePackets.video.duration
+  const srcDuration = prep.byOrder ? basePackets.video.packets / rateValue(orderFrameRate(info)) : basePackets.video.duration
   const expected = Math.round(srcDuration * rateValue(rate))
   // フレーム数は尺の照合と同じゆるさ (0.2 秒分まで) で比べる (時刻が大きく壊れた元は、一定間隔にしたときの数が数枚ずれることがある)
   const problems: string[] = []
@@ -373,7 +377,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   ctx.progress("全コマを元と比べている", 0.96)
   const tDiff = Date.now()
   const origInfo = prep.sourceInfo ?? info
-  const frameDiff = await compareFrameDiff(original, `0:${origInfo.video!.index}`, muxed, rateValue(rate), opts, compareSize(origInfo.video!), { sourceFps: origInfo.video!.avgFps || rateValue(rate), byOrder: prep.byOrder, orderRate: rateValue(outputFrameRate(info)) })
+  const frameDiff = await compareFrameDiff(original, `0:${origInfo.video!.index}`, muxed, rateValue(rate), opts, compareSize(origInfo.video!), { sourceFps: origInfo.video!.avgFps || rateValue(rate), byOrder: prep.byOrder, orderRate: rateValue(orderFrameRate(info)) })
   timings["全コマの比較"] = sec(Date.now() - tDiff)
   ctx.log(frameDiffText(frameDiff))
   if (frameDiff.status !== "pass") {
