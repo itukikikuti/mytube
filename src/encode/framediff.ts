@@ -1,6 +1,8 @@
 // 全コマの壊れの検査 (単純な比較): 元と結果を全コマデコードし、両方を同じ大きさの白黒の絵 (320x180。縦長なら 180x320) に縮めて比べる
 // - 結果の1コマごとに、元の近くのコマ (時刻の作り直しや一定間隔への変換で数コマずれることがある) の中で一番近いものを探す
 //   (探すのは 1/4 に縮めた絵で行い、速くする)。つなぎ目などで大きくずれたら、広く探して合わせ直す
+// - あわせて、元のコマの時刻 (pts) から「結果の n 番目のコマ = n/fps の時刻の元のコマ」(エンコードの fps フィルターと同じ対応) も候補にする
+//   (黒い区間や止まった絵では絵から位置が決まらないため。元の時刻が使えないときは、デコードした順番から付け直した時刻を使う)
 // - 合わせたコマどうしを、絵全体の PSNR と、画面を 8x4 のマスに区切ったマスごとの PSNR で比べ、一番悪いマスで判定する
 //   (一部分だけ崩れたコマを見逃さないため)
 import { spawn } from "node:child_process"
@@ -50,11 +52,14 @@ export type FrameDiffCheck = {
   status: "pass" | "review" | "fail"
 }
 
-// ffmpeg で縮めた白黒の生の絵を順に読む
-function frameReader(file: string, map: string, w: number, h: number, opts: RunOptions) {
+// ffmpeg で縮めた白黒の生の絵を順に読む。withTimes なら、各コマの時刻 (秒) も showinfo から読む (times[i] が i 番目のコマ)
+function frameReader(file: string, map: string, w: number, h: number, opts: RunOptions, withTimes = false) {
   const size = w * h
-  const ff = spawn("ffmpeg", ["-hide_banner", "-nostdin", "-v", "error", "-i", file, "-map", map, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
-    "-vf", `scale=${w}:${h}:flags=area,format=gray`, "-f", "rawvideo", "-"], { stdio: ["ignore", "pipe", "pipe"] })
+  const ff = spawn("ffmpeg", ["-hide_banner", "-nostdin", "-nostats", "-v", withTimes ? "info" : "error", "-i", file, "-map", map, "-an", "-sn", "-dn", "-fps_mode", "passthrough",
+    "-vf", `scale=${w}:${h}:flags=area,format=gray${withTimes ? ",showinfo" : ""}`, "-f", "rawvideo", "-"], { stdio: ["ignore", "pipe", "pipe"] })
+  const times: number[] = []
+  let line = ""
+  let count = 0
   const onAbort = () => ff.kill("SIGKILL")
   opts.signal?.addEventListener("abort", onAbort, { once: true })
   let buf: Buffer = Buffer.alloc(0)
@@ -66,7 +71,20 @@ function frameReader(file: string, map: string, w: number, h: number, opts: RunO
     if (buf.length > size * 32) ff.stdout.pause()
     waiters.splice(0).forEach((x) => x())
   })
-  ff.stderr.on("data", (c: Buffer) => { error = (error + c.toString()).slice(-2000) })
+  ff.stderr.on("data", (c: Buffer) => {
+    if (!withTimes) {
+      error = (error + c.toString()).slice(-2000)
+      return
+    }
+    const lines = (line + c.toString()).split("\n")
+    line = lines.pop() ?? ""
+    for (const l of lines) {
+      const m = /Parsed_showinfo.*\bn:\s*\d+\s+pts:\s*\S+\s+pts_time:(\S+)/.exec(l)
+      if (m) times.push(Number(m[1]))
+      else if (!/^\s|^(Input|Output|Stream|Press|\[Parsed_showinfo)/.test(l)) error = (error + l + "\n").slice(-2000)
+    }
+    waiters.splice(0).forEach((x) => x())
+  })
   ff.on("close", () => {
     ended = true
     opts.signal?.removeEventListener("abort", onAbort)
@@ -75,7 +93,9 @@ function frameReader(file: string, map: string, w: number, h: number, opts: RunO
   return {
     async next(): Promise<Uint8Array | null> {
       for (;;) {
-        if (buf.length >= size) {
+        // 時刻も読むときは、そのコマの時刻が届くまで待つ
+        if (buf.length >= size && (!withTimes || times.length > count || ended)) {
+          count++
           const f = new Uint8Array(buf.subarray(0, size))
           buf = buf.subarray(size)
           if (buf.length < size * 16) ff.stdout.resume()
@@ -87,6 +107,7 @@ function frameReader(file: string, map: string, w: number, h: number, opts: RunO
       }
     },
     error: () => error,
+    time: (i: number) => times[i],
   }
 }
 
@@ -158,10 +179,35 @@ export function compareSize(v: { width: number; height: number; rotation?: numbe
   return tall ? { w: 180, h: 320 } : { w: 320, h: 180 }
 }
 
-// sourceFps: 元のフレームレート (時刻から元の位置を見込むのに使う。省くと fps と同じ)
-export async function compareFrameDiff(original: string, originalMap: string, result: string, fps: number, opts: RunOptions = {}, size = { w: 320, h: 180 }, sourceFps = fps): Promise<FrameDiffCheck> {
+// 元のコマと結果のコマの時刻の対応
+// - fps: 結果 (一定間隔) のフレームレート
+// - sourceFps: 元の平均のフレームレート (時刻の見込みに使う)
+// - byOrder: 結果を、元の時刻を使わずデコードした順番から付け直して作ったとき (このときの元の i 番目の時刻は i / orderRate)
+export type FrameTiming = { sourceFps?: number; byOrder?: boolean; orderRate?: number }
+
+export async function compareFrameDiff(original: string, originalMap: string, result: string, fps: number, opts: RunOptions = {}, size = { w: 320, h: 180 }, timing: FrameTiming = {}): Promise<FrameDiffCheck> {
   const { w, h } = size
-  const src = frameReader(original, originalMap, w, h, opts)
+  const sourceFps = timing.sourceFps || fps
+  const src = frameReader(original, originalMap, w, h, opts, !timing.byOrder)
+  // 元の i 番目のコマの時刻 (最初のコマからの秒)。読めなかったコマは前のコマ + 1コマ分
+  const srcTimes: number[] = []
+  const srcTime = (i: number) => {
+    while (srcTimes.length <= i) {
+      const j = srcTimes.length
+      const raw = timing.byOrder ? j / (timing.orderRate || sourceFps) : src.time(j)
+      const prev = j ? srcTimes[j - 1] : 0
+      srcTimes.push(Number.isFinite(raw) ? raw : prev + 1 / sourceFps)
+    }
+    return srcTimes[i] - srcTimes[0]
+  }
+  // fps フィルターと同じ対応: 結果の n 番目には、時刻を 1/fps 単位に丸めて n 以下になる最後の元のコマが入る
+  let timePtr = 0
+  const slotOf = (i: number) => Math.round(srcTime(i) * fps)
+  // (元の時刻が壊れていても、いまの位置から JUMP_SECONDS より先へは読み進めない)
+  const byTime = async (n: number) => {
+    while (timePtr + 1 <= pos + JUMP_SECONDS * sourceFps && (await need(timePtr + 1)) && slotOf(timePtr + 1) <= n) timePtr++
+    return timePtr
+  }
   const out = frameReader(result, "0:v:0", w, h, opts)
   const ref: Frame[] = []
   let base = 0 // ref[0] の番号
@@ -212,11 +258,11 @@ export async function compareFrameDiff(original: string, originalMap: string, re
       return r
     }
     let score = await refine(bestIdx)
-    // 1秒に1回、時刻から見込んだ元の位置とも比べ、そちらが合っていれば移る
-    // (ゆっくり変わる絵や止まった絵で、位置が少しずつ遅れていくのを直す)
-    const expected = Math.round(n * sourceFps / fps)
+    // 時刻から決まる元のコマとも比べ、そちらが合っていれば移る
+    // (黒い区間・止まった絵・ゆっくり変わる絵で、絵から位置が決まらずずれていくのを直す)
+    const expected = await byTime(n)
     const drift = Math.abs(expected - bestIdx)
-    if (n % Math.max(1, Math.round(fps)) === 0 && drift > NEAR && drift <= JUMP_SECONDS * sourceFps) {
+    if (drift > 1 && drift <= JUMP_SECONDS * sourceFps) {
       const s = await refine(expected)
       if (s.cell > score.cell) score = s
     }
@@ -252,7 +298,8 @@ export async function compareFrameDiff(original: string, originalMap: string, re
       pos = bestIdx + 1
     }
     n++
-    const keepFrom = pos - FAR - NEAR
+    // 時刻から決まる位置が遅れていても、JUMP_SECONDS より前のコマは持たない
+    const keepFrom = Math.min(pos, Math.max(timePtr, pos - JUMP_SECONDS * sourceFps)) - FAR - NEAR
     if (keepFrom - base > 1200) {
       ref.splice(0, keepFrom - base)
       base = keepFrom

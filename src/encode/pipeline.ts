@@ -367,7 +367,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   ctx.progress("全コマを元と比べている", 0.96)
   const tDiff = Date.now()
   const origInfo = prep.sourceInfo ?? info
-  const frameDiff = await compareFrameDiff(original, `0:${origInfo.video!.index}`, muxed, rateValue(rate), opts, compareSize(origInfo.video!), origInfo.video!.avgFps || rateValue(rate))
+  const frameDiff = await compareFrameDiff(original, `0:${origInfo.video!.index}`, muxed, rateValue(rate), opts, compareSize(origInfo.video!), { sourceFps: origInfo.video!.avgFps || rateValue(rate), byOrder: prep.byOrder, orderRate: rateValue(outputFrameRate(info)) })
   timings["全コマの比較"] = sec(Date.now() - tDiff)
   ctx.log(frameDiffText(frameDiff))
   if (frameDiff.status !== "pass") {
