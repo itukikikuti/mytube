@@ -9,7 +9,7 @@ import type { VerifyOutcome } from "./check.js"
 import {
   appendLog, cancelAllQueued, pastDeadline, workerDeadline, claimNextJob, countQueued, countRunning, enqueueJob, enqueueNewJobs, finishJob, getJob, getMarker, listJobs, listProbes,
   loadSettings, readHeartbeats, requestCancel, retryJob, saveSettings, updateProgress, writeHeartbeat, type Job, type ProbeRow,
-  nextPlayCheck, savePlayCheck,
+  nextPlayCheck, noteRejected, savePlayCheck,
 } from "./db.js"
 import { VERIFY_LABELS, verifyStatus, type PlayCheck } from "./verify.js"
 import { encodePathSegments, sendFile } from "./files.js"
@@ -17,7 +17,7 @@ import { escapeHtml, formatDuration, formatSize } from "./html.js"
 import type { EncodeOutcome } from "./pipeline.js"
 import { BASE_FILE } from "./repair.js"
 import { encodeSettingsSchema, type EncodeSettings } from "./settings.js"
-import { listUploadFiles, loadNasClasses, localSourceFor, mediaPath, moveToRejected, sourcePath, workDirFor, type NasClass } from "./sources.js"
+import { keepRejected, listUploadFiles, loadNasClasses, localSourceFor, mediaPath, moveToRejected, sourcePath, workDirFor, type NasClass } from "./sources.js"
 
 // エンコード確認画面 (/encode)。既存の一覧・DB とは独立している
 export const encodeApp = new Hono()
@@ -566,6 +566,32 @@ encodeApp.put("/worker/jobs/:id{[0-9]+}/output", async (c) => {
     return c.json({ error: "size mismatch" }, 400)
   }
   return c.json({ ok: true })
+})
+
+// PC が検査で採用しなかったエンコード結果: 受け取って、消さずに _rejected/ へ移す (戻り値 file = 移した先)
+encodeApp.put("/worker/jobs/:id{[0-9]+}/rejected", async (c) => {
+  const job = ownedJob(c)
+  if (!job) return c.json({ error: "not yours" }, 409)
+  const body = c.req.raw.body
+  if (!body) return c.json({ error: "empty" }, 400)
+  const dest = path.join(workDirFor(job.id), `remote-rejected-${Date.now()}.mp4`)
+  fs.mkdirSync(path.dirname(dest), { recursive: true })
+  await pipeline(Readable.fromWeb(body as never), fs.createWriteStream(dest))
+  const expected = Number(c.req.header("content-length"))
+  if (expected && fs.statSync(dest).size !== expected) {
+    // 途中までしか届いていないもの (PC にはまだ元がある)
+    fs.rmSync(dest, { force: true })
+    return c.json({ error: "size mismatch" }, 400)
+  }
+  try {
+    const kept = await keepRejected(job.file, dest)
+    if (!kept) return c.json({ error: "no file" }, 500)
+    appendLog(job.id, `[${new Date().toLocaleString("ja-JP", { hour12: false })}] 採用しなかったエンコード結果を ${kept.file} に移した (消さない)\n`)
+    noteRejected(job.id, kept.file)
+    return c.json({ file: kept.file })
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500)
+  }
 })
 
 encodeApp.post("/worker/jobs/:id{[0-9]+}/finish", async (c) => {

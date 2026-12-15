@@ -148,19 +148,40 @@ export function assertOutputPath(p: string): void {
   if (!roots.some((root) => full.startsWith(root + path.sep))) throw new Error(`結果の置き場所の外には書き込まない: ${full}`)
 }
 
+// 結果 (「encoded/… / videos/encoded/…」) に対応する _rejected/ の中の、まだ使われていない名前
+// 同じ名前がもうあれば「名前 (2).mp4」「名前 (3).mp4」… にする (前に移したものを上書きしない)
+function rejectedNameFor(outputFile: string): { file: string; path: string } {
+  const m = /^(encoded|videos\/encoded)\/(.+)$/.exec(outputFile)
+  if (!m) throw new Error(`結果のパスではない: ${outputFile}`)
+  const parsed = path.posix.parse(m[2])
+  for (let n = 1; ; n++) {
+    const file = `${m[1]}/_rejected/${path.posix.join(parsed.dir, `${parsed.name}${n > 1 ? ` (${n})` : ""}${parsed.ext}`)}`
+    const full = mediaPath(file)
+    if (!full) throw new Error(`_rejected の置き場所が決められない: ${file}`)
+    assertOutputPath(full)
+    if (!fs.existsSync(full)) return { file, path: full }
+  }
+}
+
 // 検査で不合格になった結果を、見比べ用に _rejected へ移す (消さない)。戻り値は「encoded/… / videos/…」の形
 export async function moveToRejected(outputFile: string): Promise<{ file: string } | null> {
   const from = mediaPath(outputFile)
   if (!from || !fs.existsSync(from)) return null
   assertOutputPath(from)
-  const m = /^(encoded|videos\/encoded)\/(.+)$/.exec(outputFile)
-  if (!m) throw new Error(`結果のパスではない: ${outputFile}`)
-  const file = `${m[1]}/_rejected/${m[2]}`
-  const to = mediaPath(file)!
-  assertOutputPath(to)
-  fs.mkdirSync(path.dirname(to), { recursive: true })
-  await withRetry("不合格の結果の移動", async () => fs.renameSync(from, to))
-  return { file }
+  const to = rejectedNameFor(outputFile)
+  fs.mkdirSync(path.dirname(to.path), { recursive: true })
+  await withRetry("不合格の結果の移動", async () => fs.renameSync(from, to.path))
+  return { file: to.file }
+}
+
+// 検査で採用しなかったエンコード結果 (作業フォルダの中のファイル) を、そのジョブの結果の名前で _rejected へ移す (消さない)
+export async function keepRejected(jobFile: string, candidate: string): Promise<{ file: string } | null> {
+  if (!fs.existsSync(candidate)) return null
+  const dest = outputFor(jobFile)
+  if (!dest) throw new Error(`出力先が決められません: ${jobFile}`)
+  const to = rejectedNameFor(dest.file)
+  await moveFile(candidate, to.path)
+  return { file: to.file }
 }
 
 // NAS (CIFS) の一時的なエラー: 間を置いて何回かやり直す
@@ -208,18 +229,19 @@ export async function moveFileInto(from: string, to: string): Promise<void> {
   await moveFile(from, to)
 }
 
-// 結果 (output) を置き場所に移す。output が無ければ (元のまま) 前回の結果を消すだけ
-export async function placeOutput(jobFile: string, output: string | null): Promise<{ file: string; size: number } | null> {
+// 結果 (output) を置き場所に移す。前回の結果があれば、消さずに _rejected へ移す (replaced)
+// output が無ければ (元のまま) 前回の結果を _rejected へ移すだけ
+export async function placeOutput(jobFile: string, output: string | null): Promise<{ placed?: { file: string; size: number }; replaced?: string }> {
   const dest = outputFor(jobFile)
   const src = sourcePath(jobFile)
   if (!dest || !src) throw new Error(`出力先が決められません: ${jobFile}`)
   // 念のため: 元動画を上書きしない
   if (path.resolve(dest.path) === path.resolve(src)) throw new Error(`出力先が元動画と同じです: ${dest.path}`)
   assertOutputPath(dest.path)
-  await withRetry("NAS の前の結果の削除", async () => fs.rmSync(dest.path, { force: true }))
-  if (!output) return null
+  const replaced = fs.existsSync(dest.path) ? (await moveToRejected(dest.file))?.file : undefined
+  if (!output) return { replaced }
   await moveFile(output, dest.path)
-  return { file: dest.file, size: fs.statSync(dest.path).size }
+  return { placed: { file: dest.file, size: fs.statSync(dest.path).size }, replaced }
 }
 
 // 処理に使う元動画のローカルのコピー (NAS の元は1回だけコピーして、以後はこれだけを読む)

@@ -12,13 +12,13 @@ import { runProcess, runVerify } from "./check.js"
 import { completeJob, completeVerify } from "./complete.js"
 import {
   appendLog, claimNextJob, countQueued, countRunning, encodeDb, finishJob, finishPrepare, getMarker, isCancelRequested, listProbes, loadSettings,
-  enforceDeadline, markRestartHandled, pastDeadline, prepareIsAhead, readHeartbeats, requeueJobsOf, requeueOrphanedServerJobs, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
+  enforceDeadline, markRestartHandled, noteRejected, pastDeadline, prepareIsAhead, readHeartbeats, requeueJobsOf, requeueOrphanedServerJobs, requeueStaleJobs, saveProbe, setMarker, updateProgress, writeHeartbeat, type Job,
 } from "./db.js"
-import { checkTools, type JobContext } from "./pipeline.js"
+import { CANDIDATE_FILE, checkTools, type JobContext } from "./pipeline.js"
 import { probeMedia } from "./probe.js"
 import { CanceledError } from "./process.js"
 import { BASE_FILE, prepareSource } from "./repair.js"
-import { copyToLocal, listUploadFiles, localSourceFor, mediaPath, sourcePath, splitJobFile, workDirFor } from "./sources.js"
+import { copyToLocal, keepRejected, listUploadFiles, localSourceFor, mediaPath, sourcePath, splitJobFile, workDirFor } from "./sources.js"
 
 const POLL_MS = 3000
 const SCAN_MS = 30_000
@@ -89,16 +89,17 @@ function jobContext(job: Job, worker: string): { ctx: JobContext; controller: Ab
 // いまこのワーカーで処理中のジョブ (止まったジョブの見張りで、これ以外は待ちに戻す)
 const activeJobs = new Set<number>()
 
-function failOrCancel(job: Job, err: unknown, ctx: JobContext, elapsedMs: number) {
+// keepWork: 作業フォルダを消さない (採用しなかったエンコード結果を _rejected/ に移せなかったとき)
+function failOrCancel(job: Job, err: unknown, ctx: JobContext, elapsedMs: number, keepWork = false) {
   try {
-    failOrCancelUnsafe(job, err, ctx, elapsedMs)
+    failOrCancelUnsafe(job, err, ctx, elapsedMs, keepWork)
   } catch (e) {
     // 記録できなくても枠は空ける (見張りが待ちに戻す)
     console.error(`[job ${job.id}] 失敗の記録に失敗:`, e)
   }
 }
 
-function failOrCancelUnsafe(job: Job, err: unknown, ctx: JobContext, elapsedMs: number) {
+function failOrCancelUnsafe(job: Job, err: unknown, ctx: JobContext, elapsedMs: number, keepWork: boolean) {
   if (err instanceof CanceledError) {
     ctx.log("キャンセルしました")
     finishJob(job.id, "canceled", { elapsedMs })
@@ -107,8 +108,9 @@ function failOrCancelUnsafe(job: Job, err: unknown, ctx: JobContext, elapsedMs: 
     const message = err instanceof Error ? err.message : String(err)
     ctx.log(`失敗: ${message}`)
     finishJob(job.id, "failed", { error: message, elapsedMs })
-    // ローカルのコピーは残さない (再試行のときはコピーからやり直す)
-    fs.rmSync(workDirFor(job.id), { recursive: true, force: true })
+    // ローカルのコピーは残さない (再試行のときはコピーからやり直す)。ただし移せなかったエンコード結果があれば消さない
+    if (keepWork) ctx.log(`作業フォルダ ${workDirFor(job.id)} は消さずに残した (採用しなかったエンコード結果がある)`)
+    else fs.rmSync(workDirFor(job.id), { recursive: true, force: true })
   }
 }
 
@@ -125,6 +127,12 @@ async function prepareJobInner(job: Job) {
   const { ctx, elapsed, stop } = jobContext(job, PREP_WORKER)
   const work = workDirFor(job.id)
   if (job.restart) {
+    // 前のエンコード結果が残っていれば、消さずに _rejected/ へ移してから作業フォルダを消す
+    if (!(await keepCandidates(job, work, ctx))) {
+      failOrCancel(job, new Error("前のエンコード結果を _rejected/ に移せない"), ctx, 0, true)
+      stop()
+      return
+    }
     fs.rmSync(work, { recursive: true, force: true })
     markRestartHandled(job.id)
   }
@@ -167,6 +175,12 @@ async function encodeJobInner(job: Job) {
   const { ctx, elapsed, stop } = jobContext(job, ENCODE_WORKER)
   const work = workDirFor(job.id)
   const encWork = path.join(work, `enc-${ENCODE_WORKER}`)
+  // 前に中断したときのエンコード結果が残っていれば、消さずに _rejected/ へ移してから始める
+  if (!(await keepCandidates(job, encWork, ctx))) {
+    failOrCancel(job, new Error("前のエンコード結果を _rejected/ に移せない"), ctx, 0, true)
+    stop()
+    return
+  }
   fs.rmSync(encWork, { recursive: true, force: true })
   ctx.log(job.kind === "verify" ? "結果の確かめ直しを開始 (サーバー)" : "判定・エンコードを開始 (サーバー)")
   try {
@@ -187,11 +201,46 @@ async function encodeJobInner(job: Job) {
       ctx.log(`完了: ${result.reason}${result.outputFile ? ` → ${result.outputFile}` : ""} (${Math.round(elapsed() / 1000)} 秒)`)
     }
   } catch (err) {
-    failOrCancel(job, err, ctx, elapsed())
-    fs.rmSync(encWork, { recursive: true, force: true })
+    // 検査で採用しなかった (必ずエンコードするもので失敗にした) エンコード結果などは、消さずに _rejected/ へ移す
+    const kept = err instanceof CanceledError || (await keepCandidates(job, encWork, ctx))
+    failOrCancel(job, err, ctx, elapsed(), !kept)
+    if (kept) fs.rmSync(encWork, { recursive: true, force: true })
   } finally {
     stop()
   }
+}
+
+// 作業フォルダ (dir) の中に残ったエンコード結果: サーバーのエンコード (enc・enc2 の中)、PC から受け取ったもの
+function candidatesIn(dir: string): string[] {
+  if (!fs.existsSync(dir)) return []
+  const found: string[] = []
+  const walk = (d: string, depth: number) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, e.name)
+      if (e.isDirectory() && depth < 3) walk(full, depth + 1)
+      else if (e.isFile() && (e.name === CANDIDATE_FILE || /^remote-(output|rejected)/.test(e.name))) found.push(full)
+    }
+  }
+  walk(dir, 0)
+  return found
+}
+
+// 作業フォルダ (dir) に残ったエンコード結果を _rejected/ へ移す (消さない)。移せなければ false (そのときは作業フォルダを消さない)
+async function keepCandidates(job: Job, dir: string, ctx: JobContext): Promise<boolean> {
+  let ok = true
+  for (const candidate of candidatesIn(dir)) {
+    try {
+      const kept = await keepRejected(job.file, candidate)
+      if (kept) {
+        ctx.log(`採用しなかったエンコード結果を ${kept.file} に移した (消さない)`)
+        noteRejected(job.id, kept.file)
+      }
+    } catch (e) {
+      ctx.log(`採用しなかったエンコード結果を _rejected/ に移せなかった: ${e instanceof Error ? e.message : e}`)
+      ok = false
+    }
+  }
+  return ok
 }
 
 function sendWake(mac: string, address: string): Promise<void> {

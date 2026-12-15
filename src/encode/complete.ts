@@ -6,7 +6,7 @@ import type { ProcessOutcome, VerifyOutcome } from "./check.js"
 import { appendLog, finishJob, requeueAsProcess, saveVerified, type Job, type JobResult } from "./db.js"
 import { metadataLine, writeMetadata } from "./meta.js"
 import { BASE_FILE, type Prepared } from "./repair.js"
-import { assertOutputPath, mediaPath, moveFileInto, moveToRejected, placeOutput, workDirFor } from "./sources.js"
+import { assertOutputPath, keepRejected, mediaPath, moveFileInto, moveToRejected, placeOutput, workDirFor } from "./sources.js"
 
 export const REPAIR_LABELS: Record<Prepared["repairs"][number], string> = {
   remux: "MP4 に詰め直し",
@@ -43,20 +43,33 @@ export async function completeJob(job: Job, outcome: Omit<ProcessOutcome, "outpu
     appendLog(job.id, `[${stamp()}] 処理の記録を書き込んだ: ${line}\n`)
     return out
   }
+  // 検査で採用しなかったエンコード結果は消さずに _rejected/ へ (PC の結果は、受け取ったときにもう移してある)
+  let rejectedFile: string | undefined
+  if (outcome.rejected) {
+    rejectedFile = path.isAbsolute(outcome.rejected) ? (await keepRejected(job.file, outcome.rejected))?.file : outcome.rejected
+    if (rejectedFile) appendLog(job.id, `[${stamp()}] 採用しなかったエンコード結果を ${rejectedFile} に移した (消さない)\n`)
+  }
+  // 前の結果があれば、消さずに _rejected/ へ移してから置く
+  const place = async (file: string | null) => {
+    const r = await placeOutput(job.file, file)
+    if (r.replaced) appendLog(job.id, `[${stamp()}] 前の結果を ${r.replaced} に移した (消さない)\n`)
+    return r.placed
+  }
   let result: JobResult
   if (outcome.decision === "encoded") {
     if (!encodedFile || !fs.existsSync(encodedFile)) throw new Error("エンコード結果のファイルがありません")
     const r = { ...common, decision: "encoded" as const }
-    const placed = (await placeOutput(job.file, await stamped(encodedFile, r)))!
+    const placed = (await place(await stamped(encodedFile, r)))!
     result = { ...r, reason: outcome.reason, outputFile: placed.file, outputSize: placed.size, frames: outcome.frames, durations: outcome.durations }
   } else if (prep.base === "repaired") {
     const r = { ...common, decision: "repaired" as const }
-    const placed = (await placeOutput(job.file, await stamped(path.join(work, BASE_FILE), r)))!
+    const placed = (await place(await stamped(path.join(work, BASE_FILE), r)))!
     result = { ...r, reason: `${repairText(prep.repairs)}だけ (${outcome.reason})`, outputFile: placed.file, outputSize: placed.size }
   } else {
-    await placeOutput(job.file, null)
+    await place(null)
     result = { ...common, decision: "original", reason: outcome.reason }
   }
+  if (rejectedFile) result.rejectedFile = rejectedFile
   finishJob(job.id, "done", { result, elapsedMs })
   fs.rmSync(work, { recursive: true, force: true })
   return result

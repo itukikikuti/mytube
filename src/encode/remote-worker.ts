@@ -11,7 +11,7 @@ import path from "node:path"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { runProcess, runVerify } from "./check.js"
-import type { JobContext } from "./pipeline.js"
+import { CANDIDATE_FILE, type JobContext } from "./pipeline.js"
 import { CanceledError, run } from "./process.js"
 import type { Prepared } from "./repair.js"
 import type { EncodeSettings } from "./settings.js"
@@ -52,7 +52,7 @@ async function postJson<T>(pathname: string, body: unknown): Promise<{ status: n
 }
 
 // 結果のファイルをサーバーへ送る (大きいのでストリームで)
-function putFile(pathname: string, file: string, signal: AbortSignal): Promise<void> {
+function putFile(pathname: string, file: string, signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     const url = new URL(`${SERVER}/encode/worker${pathname}`)
     const req = http.request(url, {
@@ -63,11 +63,21 @@ function putFile(pathname: string, file: string, signal: AbortSignal): Promise<v
       let text = ""
       res.setEncoding("utf8")
       res.on("data", (chunk) => (text += chunk))
-      res.on("end", () => (res.statusCode === 200 ? resolve() : reject(new Error(`結果を送れませんでした (${res.statusCode} ${text})`))))
+      res.on("end", () => (res.statusCode === 200 ? resolve(text) : reject(new Error(`結果を送れませんでした (${res.statusCode} ${text})`))))
     })
     req.on("error", reject)
     fs.createReadStream(file).on("error", reject).pipe(req)
   })
+}
+
+// 採用しなかったエンコード結果をサーバーに送り、_rejected/ に移した先を返す
+async function sendRejected(jobId: number, file: string, signal: AbortSignal): Promise<string> {
+  const text = await putFile(`/jobs/${jobId}/rejected`, file, signal)
+  const moved = (JSON.parse(text) as { file?: string }).file
+  if (!moved) throw new Error(`移した先が返ってこない (${text})`)
+  console.log(`[job ${jobId}] 採用しなかったエンコード結果を ${moved} に移した`)
+  fs.rmSync(file, { force: true })
+  return moved
 }
 
 // ジョブの間、PC がスリープしないようにする (SetThreadExecutionState を持ち続ける PowerShell)
@@ -115,6 +125,11 @@ async function processJob(job: ClaimedJob) {
     },
   }
   const work = path.join(WORK_DIR, `job-${job.id}`)
+  let keepWork = false
+  // 前に送れなかったエンコード結果が残っていれば、別の名前にして残す (消さない)
+  if (fs.existsSync(work) && fs.readdirSync(work).some((d) => fs.existsSync(path.join(work, d, CANDIDATE_FILE)))) {
+    fs.renameSync(work, `${work}-kept-${Date.now()}`)
+  }
   fs.rmSync(work, { recursive: true, force: true })
   fs.mkdirSync(work, { recursive: true })
   const awake = keepAwake()
@@ -159,12 +174,30 @@ async function processJob(job: ClaimedJob) {
       await flush()
       await putFile(`/jobs/${job.id}/output`, outcome.output, controller.signal)
     }
+    // 検査で採用しなかったエンコード結果は、サーバーに送って _rejected/ へ移してもらう (消さない)
+    if (outcome.rejected) {
+      ctx.progress("採用しなかった結果を送信中", 0.98)
+      outcome.rejected = await sendRejected(job.id, outcome.rejected, controller.signal)
+    }
     const { output: _output, ...rest } = outcome
     await flush()
     const fin = await postJson<{ error?: string }>(`/jobs/${job.id}/finish`, { status: "done", outcome: rest, elapsedMs: Date.now() - start, log: pendingLog })
     if (fin.status !== 200) throw new Error(`完了を伝えられませんでした (${fin.status} ${fin.data?.error ?? ""})`)
     console.log(`[job ${job.id}] 完了: ${outcome.reason}`)
   } catch (err) {
+    // 失敗したとき (必ずエンコードするものが検査で不合格など) も、エンコード結果が残っていればサーバーの _rejected/ へ送る
+    if (!lost && !controller.signal.aborted && job.kind !== "verify") {
+      for (const dir of ["enc", "enc2"]) {
+        const candidate = path.join(work, dir, CANDIDATE_FILE)
+        if (!fs.existsSync(candidate)) continue
+        try {
+          await sendRejected(job.id, candidate, new AbortController().signal)
+        } catch (e) {
+          keepWork = true
+          log(`採用しなかったエンコード結果をサーバーに送れなかった (${e instanceof Error ? e.message : e})。${work} に残した`)
+        }
+      }
+    }
     if (lost) {
       console.log(`[job ${job.id}] サーバーで待ちに戻された・消されたので中断しました`)
     } else {
@@ -176,7 +209,8 @@ async function processJob(job: ClaimedJob) {
   } finally {
     clearInterval(timer)
     awake?.kill()
-    fs.rmSync(work, { recursive: true, force: true })
+    // 送れなかったエンコード結果があれば、作業フォルダを消さない
+    if (!keepWork) fs.rmSync(work, { recursive: true, force: true })
   }
 }
 

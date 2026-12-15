@@ -37,6 +37,9 @@ export type EncodeOutcome = {
   trials: Trial[]
   // 採用したエンコード結果 (作業フォルダの中)
   output?: string
+  // 検査で採用しなかったエンコード結果 (消さずに _rejected/ に移す。作業フォルダの中のファイル、
+  // または PC から受け取って移したあとの置き場所のパス)
+  rejected?: string
   encodedSize?: number
   vmaf?: VmafCheck
   // 全コマの壊れの検査 (元と比べる単純な比較)
@@ -45,6 +48,9 @@ export type EncodeOutcome = {
   durations?: { source: number; encoded: number }
   timings: Record<string, number>
 }
+
+// 検査で採用しなかったエンコード結果の作業フォルダの中の名前 (失敗したときも、ワーカーがこれを _rejected/ に移す)
+export const CANDIDATE_FILE = "out.mp4"
 
 // 探索で最初に試す CRF (tune=0 で VMAF 95 だと多くの動画で 25〜35 に落ち着く)
 const START_CRF = 32
@@ -321,7 +327,7 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   timings["エンコード"] = sec(Date.now() - tEncode)
 
   // ===== 5. 結合 (音声: 上限以下の aac/opus/mp3 はそのまま、それ以外は Opus。全トラック残す。字幕は残さない) =====
-  const muxed = path.join(work, "out.mp4")
+  const muxed = path.join(work, CANDIDATE_FILE)
   const audioOffset = info.audios.length ? -(v.startTime - info.startTime) : 0
   const audio = audioArgs(info.audios, decideAudio)
   await runChecked("ffmpeg", [
@@ -357,10 +363,10 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   ctx.log(`検査: フレーム ${outPackets.video.packets} (一定間隔にすると ${expected})、映像 ${outPackets.video.duration.toFixed(3)}秒 (元 ${srcDuration.toFixed(3)}秒)` +
     (info.audios.length ? `、音声 ${outPackets.audio.duration.toFixed(2)}秒 (元 ${basePackets.audio.duration.toFixed(2)}秒)` : "") +
     (problems.length ? `\n問題: ${problems.join(" / ")}` : "、問題なし"))
+  // 検査で採用しないエンコード結果は消さない (作業フォルダに残し、ワーカーが _rejected/ に移す)
   if (problems.length) {
-    removeQuietly(muxed)
     if (mustEncode) throw new Error(`エンコード結果の検査で問題 (必ずエンコードするものなので元のままにはしない): ${problems.join(" / ")}`)
-    return keep(`エンコード結果の検査で問題: ${problems.join(" / ")}`)
+    return { ...keep(`エンコード結果の検査で問題: ${problems.join(" / ")}`), rejected: muxed }
   }
   // ===== 7. 必ず通す検査: 全コマの壊れ (元と比べる単純な比較)。壊れたコマが続けば採用しない =====
   // (全体の VMAF は重いので測らない。VMAF は CRF を決めるサンプルの比較だけに使う)
@@ -371,16 +377,14 @@ export async function evaluateAndEncode(base: string, prep: Prepared, settings: 
   timings["全コマの比較"] = sec(Date.now() - tDiff)
   ctx.log(frameDiffText(frameDiff))
   if (frameDiff.status !== "pass") {
-    removeQuietly(muxed)
     const why = `全コマの比較で${frameDiff.status === "fail" ? "不合格" : "要確認"} (壊れたコマ ${frameDiff.bad} 枚、続いた最長 ${frameDiff.worstRun} 枚)`
     if (mustEncode) throw new Error(`エンコード結果の検査で問題 (必ずエンコードするものなので元のままにはしない): ${why}`)
-    return { ...keep(`エンコード結果の検査で問題: ${why}`), frameDiff }
+    return { ...keep(`エンコード結果の検査で問題: ${why}`), frameDiff, rejected: muxed }
   }
   const encodedSize = fs.statSync(muxed).size
   // 実際の大きさ (音声も含めた全体) で判定する。見込みが外れて元の shrinkRatio 倍を超えたら採用しない (必ずエンコードするものは別)
   if (!mustEncode && encodedSize > sourceSize * settings.shrinkRatio) {
-    removeQuietly(muxed)
-    return { ...keep(`エンコード結果が元の ${(encodedSize / sourceSize * 100).toFixed(1)}% (音声込み) で、${(settings.shrinkRatio * 100).toFixed(0)}% を超える`), frameDiff }
+    return { ...keep(`エンコード結果が元の ${(encodedSize / sourceSize * 100).toFixed(1)}% (音声込み) で、${(settings.shrinkRatio * 100).toFixed(0)}% を超える`), frameDiff, rejected: muxed }
   }
   timings["合計"] = sec(Date.now() - t0)
   const ratio = encodedSize / sourceSize

@@ -357,20 +357,25 @@ export function isCancelRequested(id: number): boolean {
 export function finishJob(id: number, status: "done" | "failed" | "canceled", fields: { result?: JobResult; error?: string; elapsedMs: number }): void {
   encodeDb().prepare(`
     UPDATE encode_jobs SET status = @status, stage = @stage, progress = @progress,
-      result = CASE WHEN kind = 'verify' AND @result IS NULL THEN result ELSE @result END,
+      result = CASE WHEN @result IS NULL THEN result ELSE @result END,
       error = @error, elapsed_ms = @elapsed, finished_at = @finished, cancel_requested = 0, lease_at = NULL
     WHERE id = @id
   `).run({
     status,
     stage: status === "done" ? "完了" : status === "failed" ? "失敗" : "キャンセル",
     progress: status === "done" ? 1 : 0,
-    // 確かめ直しのジョブが失敗・キャンセルしたときは、前の結果の記録を残す
+    // 失敗・キャンセルしたときは、前の結果の記録 (_rejected/ に移したものなど) を残す
     result: fields.result ? JSON.stringify(fields.result) : null,
     error: fields.error ?? null,
     elapsed: fields.elapsedMs,
     finished: Date.now(),
     id,
   })
+}
+
+// 採用しなかった結果を _rejected/ に移したことを、ジョブの結果の記録に書く (記録が無ければログだけ)
+export function noteRejected(id: number, file: string): void {
+  encodeDb().prepare("UPDATE encode_jobs SET result = json_set(result, '$.rejectedFile', ?) WHERE id = ? AND result IS NOT NULL").run(file, id)
 }
 
 // ===== 再生の確認 (PC の Chrome) =====
