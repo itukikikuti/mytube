@@ -4,6 +4,8 @@
 // - スライダー: 動画の上をドラッグすると、境目より左が元動画・右が変換後になり、境目をドラッグで動かせる
 // - 2窓: 変換後と元動画を横に並べて再生
 // どちらのモードでも 2つの動画は再生位置・一時停止・シークを常に同期させる (変換後側が主、元動画側が従)
+// 音声: フリッカーテストでは表示している側の音声だけを鳴らす (もう片方はミュート)。ほかのモードは変換後の音声
+//   2つの動画はどちらも再生し続けているので、ミュートを付け替えるだけで途切れずに切り替わる
 export function initComparePlayer(root) {
   const stage = root.querySelector('.compare-stage');
   const encodedVideo = root.querySelector('.compare-video-encoded');
@@ -29,6 +31,7 @@ export function initComparePlayer(root) {
     encodedLabel.textContent = mode === 'slider' ? '変換後 ▶' : '◀ 変換後';
     originalLabel.textContent = mode === 'slider' ? '◀ 元動画' : '元動画 ▶';
     updateSideDisplay();
+    updateAudio();
   }
 
   function setShowOriginal(value) {
@@ -36,6 +39,16 @@ export function initComparePlayer(root) {
     showingOriginal = value;
     root.classList.toggle('show-original', value);
     updateSideDisplay();
+    updateAudio();
+  }
+
+  // 鳴らす側を決めて、先にもう片方をミュートしてから鳴らす (二重に鳴らないように)
+  function updateAudio() {
+    const originalPlayable = originalVideo.currentSrc && !originalVideo.error;
+    const useOriginal = root.dataset.mode === 'flicker' && showingOriginal && originalPlayable;
+    const [silent, audible] = useOriginal ? [encodedVideo, originalVideo] : [originalVideo, encodedVideo];
+    silent.muted = true;
+    audible.muted = false;
   }
 
   function updateSideDisplay() {
@@ -151,6 +164,7 @@ export function initComparePlayer(root) {
   });
   originalVideo.addEventListener('error', () => {
     if (originalVideo.getAttribute('src')) showMessage('元動画をこのブラウザで再生できません');
+    updateAudio();
   });
   encodedVideo.addEventListener('error', () => {
     if (encodedVideo.getAttribute('src')) showMessage('変換後の動画を再生できません');
